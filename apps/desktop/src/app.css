@@ -2793,6 +2793,10 @@ body {
   word-break: break-all;
   user-select: all;
 }
+.gen__pw--passphrase {
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
 .gen__pw .c-num { color: var(--accent); }
 .gen__pw .c-sym { color: var(--vault); }
 .gen__pw-placeholder {
@@ -2826,6 +2830,13 @@ body {
 .gen__ctrl .slider {
   grid-column: 2 / 4;
 }
+.gen__ctrl .seg {
+  grid-column: 2 / 4;
+  justify-self: start;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+.gen__ctrl .seg__opt { text-transform: none; }
 .gen__ctrl .switch {
   grid-column: 3;
   justify-self: end;
@@ -3305,7 +3316,8 @@ body {
     grid-template-columns: minmax(0, 1fr) auto;
     gap: 8px 12px;
   }
-  .gen__ctrl .slider {
+  .gen__ctrl .slider,
+  .gen__ctrl .seg {
     grid-column: 1 / -1;
   }
   .gen__ctrl .switch {

@@ -1,37 +1,27 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { COPY_CONFIRMATION_MS, writeConfiguredClipboardText } from '../../clipboard';
-  import { generatePassword, type GeneratedPassword } from '../../ipc';
   import { isEditableTarget } from '../../keyboard';
   import { uiState } from '../../stores/ui.svelte';
   import { clearEntryDraft, setEntryDraft, vaultState } from '../../stores/vault.svelte';
   import { Icon } from '../icons';
-  import { Button, Entropy, IconButton, Slider, Toggle } from '../primitives';
+  import { Button, Entropy, IconButton, Segmented, Slider, Toggle } from '../primitives';
+  import { GENERATOR_LENGTHS, GENERATOR_MODES, PasswordGenerator } from './generator.svelte';
 
-  let length = $state(24);
-  let uppercase = $state(true);
-  let lowercase = $state(true);
-  let digits = $state(true);
-  let symbols = $state(true);
-  let excludeAmbiguous = $state(false);
-  let generated = $state<GeneratedPassword | null>(null);
-  let isRevealed = $state(false);
-  let busy = $state(false);
-  let copied = $state(false);
-  let errorMessage = $state('');
-  let copyTimer: ReturnType<typeof setTimeout> | null = null;
-  let generationCounter = 0;
+  const generator = new PasswordGenerator();
+  const lengthSettings = $derived(GENERATOR_LENGTHS[generator.mode]);
+  const entropyBits = $derived(generator.result ? Math.round(generator.result.entropyBits) : 0);
+  const strengthLabel = $derived(generator.result ? strengthFromEntropy(entropyBits) : 'pending');
+  const entropyFilled = $derived(generator.result ? Math.max(1, Math.min(16, Math.round(entropyBits / 8))) : 0);
+  const metaEntropy = $derived(generator.result ? `${entropyBits} bits` : 'pending');
 
-  const symbolHint = '! @ # $ % ^ & * ( ) - _ = + [ ] { } : ; , . ?';
   const passwordMask = '•'.repeat(24);
-  const hasCharacterSet = $derived(uppercase || lowercase || digits || symbols);
-  const entropyBits = $derived(generated ? Math.round(generated.entropyBits) : 0);
-  const strengthLabel = $derived(strengthFromEntropy(entropyBits));
-  const entropyFilled = $derived(generated ? Math.max(1, Math.min(16, Math.round(entropyBits / 8))) : 0);
-  const metaEntropy = $derived(generated ? `${entropyBits} bits` : 'pending');
-  const displayedPassword = $derived(
-    generated ? (isRevealed ? generated.password : passwordMask) : '',
-  );
+  const randomControls = [
+    { key: 'uppercase', title: 'uppercase', hint: 'A–Z', label: 'Uppercase letters' },
+    { key: 'lowercase', title: 'lowercase', hint: 'a–z', label: 'Lowercase letters' },
+    { key: 'digits', title: 'numbers', hint: '0–9', label: 'Numbers' },
+    { key: 'symbols', title: 'symbols', hint: '! @ # $ % ^ & * ( ) - _ = + [ ] { } : ; , . ?', label: 'Symbols' },
+    { key: 'excludeAmbiguous', title: 'exclude ambiguous', hint: 'e.g. 0 O 1 l I', label: 'Exclude ambiguous characters' },
+  ] as const;
 
   onMount(() => {
     function handleKeydown(event: KeyboardEvent) {
@@ -41,21 +31,21 @@
 
       const key = event.key.toLowerCase();
 
-      if (key === 'r' && !busy && hasCharacterSet) {
+      if (key === 'r' && !generator.busy && generator.canGenerate) {
         event.preventDefault();
-        void generate();
+        void generator.generate();
         return;
       }
 
       if (key === 'v') {
         event.preventDefault();
-        toggleReveal();
+        generator.toggleReveal();
         return;
       }
 
       if (key === 'c') {
         event.preventDefault();
-        void copyGenerated();
+        void generator.copy();
         return;
       }
 
@@ -69,99 +59,15 @@
 
     return () => {
       window.removeEventListener('keydown', handleKeydown);
-
-      if (copyTimer) {
-        clearTimeout(copyTimer);
-      }
+      generator.clear();
     };
   });
 
-  async function generate() {
-    const currentGeneration = ++generationCounter;
-
-    if (!hasCharacterSet) {
-      generated = null;
-      isRevealed = false;
-      copied = false;
-      errorMessage = 'Select at least one character set';
-      return;
-    }
-
-    busy = true;
-    copied = false;
-    isRevealed = false;
-    errorMessage = '';
-
-    try {
-      const nextGenerated = await generatePassword({
-        length,
-        uppercase,
-        lowercase,
-        digits,
-        symbols,
-        excludeAmbiguous,
-      });
-
-      if (currentGeneration !== generationCounter) {
-        return;
-      }
-
-      generated = nextGenerated;
-      isRevealed = false;
-    } catch (error) {
-      if (currentGeneration !== generationCounter) {
-        return;
-      }
-
-      generated = null;
-      errorMessage = messageFromError(error);
-    } finally {
-      if (currentGeneration === generationCounter) {
-        busy = false;
-      }
-    }
-  }
-
-  async function copyGenerated() {
-    if (busy || !generated?.password) {
-      return;
-    }
-
-    copied = await writeConfiguredClipboardText(generated.password);
-
-    if (copyTimer) {
-      clearTimeout(copyTimer);
-    }
-
-    copyTimer = setTimeout(() => {
-      copied = false;
-      copyTimer = null;
-    }, COPY_CONFIRMATION_MS);
-  }
-
-  function resetGenerated() {
-    generationCounter += 1;
-    generated = null;
-    isRevealed = false;
-    copied = false;
-    busy = false;
-    errorMessage = '';
-  }
-
-  function toggleReveal() {
-    if (!generated?.password) {
-      return;
-    }
-
-    isRevealed = !isRevealed;
-  }
-
   function useInNewEntry() {
-    if (!generated?.password) {
-      return;
-    }
+    const password = generator.takeForEntry();
+    if (!password) return;
 
-    setEntryDraft({ password: generated.password });
+    setEntryDraft({ password });
     vaultState.selectedEntry = null;
     uiState.view = 'edit';
   }
@@ -180,10 +86,6 @@
   }
 
   function strengthFromEntropy(entropy: number): string {
-    if (!generated) {
-      return 'pending';
-    }
-
     if (entropy >= 120) {
       return 'excellent';
     }
@@ -197,14 +99,6 @@
     }
 
     return 'weak';
-  }
-
-  function messageFromError(error: unknown): string {
-    if (typeof error === 'object' && error !== null && 'message' in error) {
-      return String(error.message);
-    }
-
-    return 'Unable to generate password';
   }
 </script>
 
@@ -220,14 +114,14 @@
 
   <div class="gen">
     <div class="gen__output">
-      <div class="gen__pw" aria-live="polite">
-        {#if generated}
-          {#if isRevealed}
-            {#each renderParts(displayedPassword) as part, index (`${part.character}-${index}`)}
+      <div class="gen__pw" class:gen__pw--passphrase={generator.mode === 'passphrase'} aria-live="polite">
+        {#if generator.result}
+          {#if generator.isRevealed}
+            {#each renderParts(generator.result.password) as part}
               <span class={part.tone}>{part.character}</span>
             {/each}
           {:else}
-            {displayedPassword}
+            {passwordMask}
           {/if}
         {:else}
           <span class="gen__pw-placeholder">press generate to mint a fresh password.</span>
@@ -240,29 +134,29 @@
         <Button
           variant="ghost"
           size="sm"
-          onclick={generate}
-          disabled={busy || !hasCharacterSet}
+          onclick={() => generator.generate()}
+          disabled={generator.busy || !generator.canGenerate}
           aria-keyshortcuts="R"
         >
           <Icon name="refresh" size={12} />
-          {busy ? 'generating' : generated ? 'regenerate' : 'generate'}
+          {generator.busy ? 'generating' : generator.result ? 'regenerate' : 'generate'}
         </Button>
         <IconButton
-          label={isRevealed ? 'Hide generated password' : 'Reveal generated password'}
-          onclick={toggleReveal}
-          disabled={!generated?.password}
+          label={generator.isRevealed ? 'Hide generated password' : 'Reveal generated password'}
+          onclick={() => generator.toggleReveal()}
+          disabled={!generator.result?.password}
           aria-keyshortcuts="V"
         >
           <Icon name="eye" size={13} />
         </IconButton>
         <Button
-          variant={copied ? 'vault' : 'primary'}
+          variant={generator.copied ? 'vault' : 'primary'}
           size="sm"
-          onclick={copyGenerated}
-          disabled={!generated?.password}
+          onclick={() => generator.copy()}
+          disabled={!generator.result?.password}
           aria-keyshortcuts="C"
         >
-          {#if copied}
+          {#if generator.copied}
             copied
           {:else}
             <Icon name="copy" size={12} />
@@ -271,92 +165,53 @@
         </Button>
       </div>
 
-      {#if errorMessage}
-        <div class="generator-error mono error" role="alert">{errorMessage}</div>
+      {#if generator.errorMessage}
+        <div class="generator-error mono error" role="alert">{generator.errorMessage}</div>
       {/if}
     </div>
 
     <div class="gen__controls">
       <div class="gen__ctrl">
-        <div class="gen__ctrl-k">length<small>characters</small></div>
+        <div class="gen__ctrl-k">type</div>
+        <Segmented
+          ariaLabel="Password type"
+          value={generator.mode}
+          options={GENERATOR_MODES}
+          onselect={(mode) => generator.selectMode(mode)}
+        />
+      </div>
+
+      <div class="gen__ctrl">
+        <div class="gen__ctrl-k">length<small>{lengthSettings.unit}</small></div>
         <Slider
-          value={length}
-          min={8}
-          max={48}
+          value={generator.length}
+          min={lengthSettings.min}
+          max={lengthSettings.max}
           step={1}
-          ariaLabel="Password length"
-          valueLabel={String(length)}
-          oninput={(next) => {
-            length = next;
-            resetGenerated();
-          }}
+          ariaLabel={lengthSettings.label}
+          oninput={(length) => generator.setLength(length)}
         />
       </div>
 
-      <div class="gen__ctrl">
-        <div class="gen__ctrl-k">uppercase<small>A–Z</small></div>
-        <Toggle
-          label="Uppercase letters"
-          checked={uppercase}
-          ontoggle={(next) => {
-            uppercase = next;
-            resetGenerated();
-          }}
-        />
-      </div>
-
-      <div class="gen__ctrl">
-        <div class="gen__ctrl-k">lowercase<small>a–z</small></div>
-        <Toggle
-          label="Lowercase letters"
-          checked={lowercase}
-          ontoggle={(next) => {
-            lowercase = next;
-            resetGenerated();
-          }}
-        />
-      </div>
-
-      <div class="gen__ctrl">
-        <div class="gen__ctrl-k">numbers<small>0–9</small></div>
-        <Toggle
-          label="Numbers"
-          checked={digits}
-          ontoggle={(next) => {
-            digits = next;
-            resetGenerated();
-          }}
-        />
-      </div>
-
-      <div class="gen__ctrl">
-        <div class="gen__ctrl-k gen__ctrl-k--wide">symbols<small>{symbolHint}</small></div>
-        <Toggle
-          label="Symbols"
-          checked={symbols}
-          ontoggle={(next) => {
-            symbols = next;
-            resetGenerated();
-          }}
-        />
-      </div>
-
-      <div class="gen__ctrl">
-        <div class="gen__ctrl-k">exclude ambiguous<small>e.g. 0 O 1 l I</small></div>
-        <Toggle
-          label="Exclude ambiguous characters"
-          checked={excludeAmbiguous}
-          variant="vault"
-          ontoggle={(next) => {
-            excludeAmbiguous = next;
-            resetGenerated();
-          }}
-        />
-      </div>
+      {#if generator.mode === 'random'}
+        {#each randomControls as control (control.key)}
+          <div class="gen__ctrl">
+            <div class="gen__ctrl-k" class:gen__ctrl-k--wide={control.key === 'symbols'}>
+              {control.title}<small>{control.hint}</small>
+            </div>
+            <Toggle
+              label={control.label}
+              checked={generator.randomOptions[control.key]}
+              variant={control.key === 'excludeAmbiguous' ? 'vault' : 'default'}
+              ontoggle={(enabled) => generator.setRandomOption(control.key, enabled)}
+            />
+          </div>
+        {/each}
+      {/if}
     </div>
 
     <div class="gen__actions">
-      <Button variant="primary" onclick={useInNewEntry} disabled={!generated?.password} aria-keyshortcuts="U">
+      <Button variant="primary" onclick={useInNewEntry} disabled={!generator.result?.password} aria-keyshortcuts="U">
         <Icon name="plus" size={11} sw={2} />
         use in new entry
       </Button>
