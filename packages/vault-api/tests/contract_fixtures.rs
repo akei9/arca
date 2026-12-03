@@ -102,10 +102,38 @@ fn generator_params_match_golden_fixture() {
         symbols: Some(true),
         exclude_ambiguous: Some(false),
         mode: Some(GeneratorMode::Random),
+        word_count: None,
     };
 
     assert_fixture("generator_params.json", &params);
     assert_round_trip("generator_params.json", params);
+}
+
+#[test]
+fn passphrase_and_pin_requests_match_wire_fixtures() {
+    let passphrase = GeneratorParams {
+        mode: Some(GeneratorMode::Passphrase),
+        word_count: Some(6),
+        ..GeneratorParams::default()
+    };
+    let pin = GeneratorParams {
+        length: Some(6),
+        mode: Some(GeneratorMode::Pin),
+        ..GeneratorParams::default()
+    };
+
+    for (name, params) in [
+        ("generator_passphrase_params.json", passphrase),
+        ("generator_pin_params.json", pin),
+    ] {
+        let fixture: serde_json::Value = read_fixture_json(name);
+        let serialized = serde_json::to_value(&params).expect("serialize generator request");
+        for (field, expected) in fixture.as_object().expect("generator fixture is an object") {
+            assert_eq!(&serialized[field], expected);
+        }
+        assert_round_trip(name, params);
+        assert_fixture_has_no_secret_fields(name);
+    }
 }
 
 #[test]

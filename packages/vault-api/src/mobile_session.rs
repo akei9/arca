@@ -28,18 +28,14 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use vault_core::entry::{self as core_entry, EntryPatch, DEFAULT_ENTRY_REVISION_LIMIT};
-use vault_core::generator::{
-    self as core_generator, GeneratorConfig as CoreGeneratorConfig,
-    GeneratorMode as CoreGeneratorMode,
-};
 use vault_core::types::{EntryRevision, VaultEntry, VaultMeta};
 use vault_core::vault as core_vault;
 use vault_core::VaultError;
 
 use crate::{
     ApiError, ApiOperation, AuditFinding, AuditFindingKind, AuditSeverity, ClientKind,
-    CreateEntryRequest, EntryMutation, EntryView, ErrorCode, GeneratedSecret, GeneratorMode,
-    GeneratorParams, RevealedSecret, RevisionView, SecretString,
+    CreateEntryRequest, EntryMutation, EntryView, ErrorCode, GeneratedSecret, GeneratorParams,
+    RevealedSecret, RevisionView, SecretString,
 };
 
 pub const MOBILE_VAULT_SESSION_OPERATIONS: &[ApiOperation] = &[
@@ -629,16 +625,7 @@ impl MobileVaultSession {
     }
 
     pub fn generate_secret(&self, params: GeneratorParams) -> Result<GeneratedSecret, ApiError> {
-        self.client.authorize(ApiOperation::GenerateSecret)?;
-        let config = generator_config(params);
-        let password = core_generator::generate_password(&config);
-
-        if password.is_empty() {
-            return Err(ApiError::stable(ErrorCode::InvalidInput));
-        }
-
-        let entropy_bits = core_generator::calculate_entropy(&password, &config);
-        Ok(GeneratedSecret::new(password, entropy_bits))
+        crate::generate_secret(self.client.client_kind(), params)
     }
 
     pub fn create_entry(&mut self, request: CreateEntryRequest) -> Result<EntryView, ApiError> {
@@ -1145,25 +1132,6 @@ fn audit_kind_key(kind: &AuditFindingKind) -> &'static str {
     }
 }
 
-fn generator_config(params: GeneratorParams) -> CoreGeneratorConfig {
-    let default = CoreGeneratorConfig::default();
-
-    CoreGeneratorConfig {
-        length: params.length.unwrap_or(default.length),
-        uppercase: params.uppercase.unwrap_or(default.uppercase),
-        lowercase: params.lowercase.unwrap_or(default.lowercase),
-        digits: params.digits.unwrap_or(default.digits),
-        symbols: params.symbols.unwrap_or(default.symbols),
-        exclude_ambiguous: params
-            .exclude_ambiguous
-            .unwrap_or(default.exclude_ambiguous),
-        mode: match params.mode {
-            Some(GeneratorMode::Random) | None => CoreGeneratorMode::Random,
-            Some(GeneratorMode::Passphrase) => CoreGeneratorMode::Passphrase,
-        },
-    }
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum MobileFailureAction {
@@ -1650,7 +1618,15 @@ mod tests {
         let generated = session
             .generate_secret(GeneratorParams::default())
             .expect("secret should generate");
-        assert!(!generated.expose_secret().is_empty());
+        assert_eq!(generated.expose_secret().len(), 24);
+
+        let phrase = session
+            .generate_secret(GeneratorParams {
+                mode: Some(crate::GeneratorMode::Passphrase),
+                ..GeneratorParams::default()
+            })
+            .expect("passphrase should generate");
+        assert_eq!(phrase.expose_secret().split(' ').count(), 6);
 
         let deleted = session
             .create_entry(entry_request())

@@ -22,7 +22,10 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::Zeroizing;
 
+mod generator;
 pub mod mobile_session;
+
+pub use generator::generate_secret;
 
 /// Plaintext value that may cross a public API boundary only through explicit
 /// secret-bearing operations.
@@ -232,6 +235,8 @@ pub struct GeneratorParams {
     pub symbols: Option<bool>,
     pub exclude_ambiguous: Option<bool>,
     pub mode: Option<GeneratorMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub word_count: Option<usize>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -284,6 +289,7 @@ impl fmt::Debug for RevealedSecret {
 pub enum GeneratorMode {
     Random,
     Passphrase,
+    Pin,
 }
 
 #[derive(Clone, PartialEq)]

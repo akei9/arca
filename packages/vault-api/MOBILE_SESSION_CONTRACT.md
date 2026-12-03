@@ -101,7 +101,7 @@ capability checks, and state transitions are normative.
 | read history | entry id / newest-first bounded `RevisionView` values | `ReadHistory` | Require unlocked; return historical metadata without passwords. |
 | reveal revision | entry id plus revision index / `RevealedSecret` | `RevealSecret` | Require unlocked and explicit user action; return one historical secret without materializing the rest. |
 | copy revision | entry id plus revision index / `SecretForCopy` | `CopySecret` | Require unlocked and explicit user action; native writes immediately to the clipboard and drops the response. |
-| generate | `GeneratorParams` / `GeneratedSecret` | `RevealSecret` | Return one short-lived generated password; do not retain it unless a later mutation receives it. |
+| generate | [`GeneratorParams` / `GeneratedSecret`](GENERATOR_CONTRACT.md) | `RevealSecret` | Return one short-lived generated password; do not retain it unless a later mutation receives it. |
 | create entry | `CreateEntryRequest` / `EntryView` | `MutateEntry` | Mutate only the in-memory session and mark it dirty. |
 | update entry | id plus `EntryMutation` / `EntryView` | `MutateEntry` | Mutate only the in-memory session and mark it dirty. |
 | delete entry | id / password-free completion | `MutateEntry` | Use the existing shared delete semantics, mark dirty, and do not add a mobile-only permanent-delete path. |

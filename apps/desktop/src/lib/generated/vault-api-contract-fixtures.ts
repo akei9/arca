@@ -89,6 +89,16 @@ export const generatorParamsFixture = {
   "mode": "random"
 } as const;
 
+export const generatorPassphraseParamsFixture = {
+  "mode": "passphrase",
+  "wordCount": 6
+} as const;
+
+export const generatorPinParamsFixture = {
+  "mode": "pin",
+  "length": 6
+} as const;
+
 export const revealedSecretFixture = {
   "secret": "[redacted]"
 } as const;

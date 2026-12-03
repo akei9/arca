@@ -34,6 +34,9 @@
   "bundle": {
     "active": true,
     "targets": ["app", "dmg"],
+    "resources": {
+      "../../../packages/vault-core/wordlists/README.md": "licenses/eff-long-wordlist.md"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
