@@ -5,16 +5,15 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use tauri::{AppHandle, State};
 use vault_api::{
-    CreateEntryRequest as CreateEntryDto, EntryMutation as UpdateEntryDto, EntryView as EntryDto,
-    GeneratedSecret as GeneratedPassword, GeneratorMode as GeneratorModeDto,
+    ClientKind, CreateEntryRequest as CreateEntryDto, EntryMutation as UpdateEntryDto,
+    EntryView as EntryDto, GeneratedSecret as GeneratedPassword,
     GeneratorParams as GeneratorConfigDto, RevealedSecret, RevisionView as RevisionDto,
     SecretString, VaultSummary as VaultInfo,
 };
 use vault_core::entry as core_entry;
-use vault_core::generator as core_generator;
 use vault_core::types::EntryRevision;
 use vault_core::vault as core_vault;
-use vault_core::{GeneratorConfig, GeneratorMode, VaultEntry, VaultMeta};
+use vault_core::{VaultEntry, VaultMeta};
 use zeroize::Zeroizing;
 
 use crate::error::ArcaError;
@@ -315,11 +314,8 @@ pub fn search_entries(
 #[tauri::command]
 /// Generates a password from public generator parameters.
 pub fn generate_password(config: GeneratorConfigDto) -> Result<GeneratedPassword, ArcaError> {
-    let config = generator_config_from_dto(config);
-    let password = core_generator::generate_password(&config);
-    let entropy_bits = core_generator::calculate_entropy(&password, &config);
-
-    Ok(GeneratedPassword::new(password, entropy_bits))
+    vault_api::generate_secret(ClientKind::DesktopApp, config)
+        .map_err(|error| ArcaError::new(error.code.to_string(), error.message))
 }
 
 #[tauri::command]
@@ -475,32 +471,6 @@ fn entry_patch_from_dto(value: UpdateEntryDto) -> core_entry::EntryPatch {
         url: value.url,
         notes: value.notes,
         tags: value.tags,
-    }
-}
-
-/// Applies core defaults to partial public generator parameters.
-fn generator_config_from_dto(value: GeneratorConfigDto) -> GeneratorConfig {
-    let default = GeneratorConfig::default();
-
-    GeneratorConfig {
-        length: value.length.unwrap_or(default.length),
-        uppercase: value.uppercase.unwrap_or(default.uppercase),
-        lowercase: value.lowercase.unwrap_or(default.lowercase),
-        digits: value.digits.unwrap_or(default.digits),
-        symbols: value.symbols.unwrap_or(default.symbols),
-        exclude_ambiguous: value.exclude_ambiguous.unwrap_or(default.exclude_ambiguous),
-        mode: value
-            .mode
-            .map(generator_mode_from_dto)
-            .unwrap_or(default.mode),
-    }
-}
-
-/// Converts the public generator mode into the core generator mode.
-fn generator_mode_from_dto(value: GeneratorModeDto) -> GeneratorMode {
-    match value {
-        GeneratorModeDto::Random => GeneratorMode::Random,
-        GeneratorModeDto::Passphrase => GeneratorMode::Passphrase,
     }
 }
 
@@ -742,7 +712,7 @@ fn home_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        entry_metadata_dto, entry_patch_from_dto, generator_config_from_dto, get_entry_in_state,
+        entry_metadata_dto, entry_patch_from_dto, generate_password, get_entry_in_state,
         get_entry_revisions_in_state, inspect_vault_path_for, remember_current_vault_in_state,
         reveal_entry_password_in_state, reveal_entry_revision_password_in_state,
         revision_dto_from_revision, suggest_paths_for, update_settings_in_state,
@@ -1010,14 +980,30 @@ mod tests {
     }
 
     #[test]
-    fn generator_config_dto_uses_secure_defaults() {
-        let config = generator_config_from_dto(GeneratorConfigDto::default());
+    fn generator_command_uses_the_shared_contract() {
+        let random =
+            generate_password(GeneratorConfigDto::default()).expect("generate default password");
+        assert_eq!(random.expose_secret().len(), 24);
 
-        assert_eq!(config.length, 24);
-        assert!(config.uppercase);
-        assert!(config.lowercase);
-        assert!(config.digits);
-        assert!(config.symbols);
+        let pin = generate_password(GeneratorConfigDto {
+            length: Some(4),
+            mode: Some(vault_api::GeneratorMode::Pin),
+            ..GeneratorConfigDto::default()
+        })
+        .expect("generate PIN through desktop command");
+        assert_eq!(pin.expose_secret().len(), 4);
+        assert!(pin
+            .expose_secret()
+            .bytes()
+            .all(|byte| byte.is_ascii_digit()));
+
+        let bad = generate_password(GeneratorConfigDto {
+            length: Some(3),
+            mode: Some(vault_api::GeneratorMode::Pin),
+            ..GeneratorConfigDto::default()
+        })
+        .expect_err("reject invalid PIN through desktop command");
+        assert_eq!(bad.code, "invalid_input");
     }
 
     #[test]

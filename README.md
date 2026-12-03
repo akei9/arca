@@ -141,3 +141,6 @@ review before merge.
 </picture>
 
 [MIT](LICENSE) © 2026 Adrian Kucharczyk
+
+See the [EFF wordlist attribution](packages/vault-core/wordlists/README.md)
+for the bundled passphrase data and its license.

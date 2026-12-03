@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 export type Theme = 'paper' | 'ink';
 export type LegacyTheme = 'terminal' | 'amber';
 export type SettingsTheme = Theme | LegacyTheme;
-export type GeneratorMode = 'random' | 'passphrase';
+export type GeneratorMode = 'random' | 'passphrase' | 'pin';
 export type ClientKind =
   | 'desktopApp'
   | 'browserExtension'
@@ -123,6 +123,7 @@ export interface GeneratorConfigDto {
   symbols?: boolean;
   excludeAmbiguous?: boolean;
   mode?: GeneratorMode;
+  wordCount?: number;
 }
 
 export interface GeneratedPassword {

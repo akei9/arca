@@ -5,5 +5,5 @@ pub mod types;
 pub mod vault;
 
 pub use error::VaultError;
-pub use generator::{GeneratorConfig, GeneratorMode};
+pub use generator::{GeneratorConfig, RandomGeneratorConfig};
 pub use types::{KdfConfig, VaultEntry, VaultKey, VaultMeta};
