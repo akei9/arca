@@ -114,6 +114,16 @@
 
   <div class="gen">
     <div class="gen__output">
+      <div class="gen__mode">
+        <span id="generator-type-label" class="gen__mode-label">password type</span>
+        <Segmented
+          aria-labelledby="generator-type-label"
+          value={generator.mode}
+          options={GENERATOR_MODES}
+          onselect={(mode) => generator.selectMode(mode)}
+        />
+      </div>
+
       <div class="gen__pw" class:gen__pw--passphrase={generator.mode === 'passphrase'} aria-live="polite">
         {#if generator.result}
           {#if generator.isRevealed}
@@ -171,16 +181,6 @@
     </div>
 
     <div class="gen__controls">
-      <div class="gen__ctrl">
-        <div class="gen__ctrl-k">type</div>
-        <Segmented
-          ariaLabel="Password type"
-          value={generator.mode}
-          options={GENERATOR_MODES}
-          onselect={(mode) => generator.selectMode(mode)}
-        />
-      </div>
-
       <div class="gen__ctrl">
         <div class="gen__ctrl-k">length<small>{lengthSettings.unit}</small></div>
         <Slider

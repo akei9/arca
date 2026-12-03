@@ -13,6 +13,16 @@ vi.mock('../../clipboard', async (importOriginal) => ({
 const invokeCommand = vi.mocked(invoke);
 const copySecret = vi.mocked(writeConfiguredClipboardText);
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
 describe('desktop password generator', () => {
   beforeEach(() => {
     vi.resetAllMocks();
@@ -71,8 +81,8 @@ describe('desktop password generator', () => {
 
   it('ignores a response for the previous mode while the new mode is generating', async () => {
     const generator = new PasswordGenerator();
-    const previous = Promise.withResolvers<GeneratedPassword>();
-    const current = Promise.withResolvers<GeneratedPassword>();
+    const previous = deferred<GeneratedPassword>();
+    const current = deferred<GeneratedPassword>();
     invokeCommand.mockReturnValueOnce(previous.promise).mockReturnValueOnce(current.promise);
 
     const oldRequest = generator.generate();
@@ -120,7 +130,7 @@ describe('desktop password generator', () => {
   it('discards errors and Copy feedback after the applicable length changes', async () => {
     const generator = new PasswordGenerator();
     await generator.generate();
-    const copy = Promise.withResolvers<boolean>();
+    const copy = deferred<boolean>();
     copySecret.mockReturnValueOnce(copy.promise);
     const copyRequest = generator.copy();
     generator.setLength(25);
@@ -128,7 +138,7 @@ describe('desktop password generator', () => {
     await copyRequest;
     expect(generator.copied).toBe(false);
 
-    const response = Promise.withResolvers<GeneratedPassword>();
+    const response = deferred<GeneratedPassword>();
     invokeCommand.mockReturnValueOnce(response.promise);
     const request = generator.generate();
     generator.setLength(26);
