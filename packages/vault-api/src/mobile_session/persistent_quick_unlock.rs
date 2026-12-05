@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -68,6 +69,22 @@ impl PersistentMetadata {
         self.last_seen_at = now;
         Ok(())
     }
+
+    fn checkpoint(&self, clock: &dyn PersistentQuickUnlockClock, now: i64) -> Result<(), ApiError> {
+        if now < self.last_seen_at || !clock.record_observation(&self.enrollment_id, now) {
+            return Err(unavailable());
+        }
+        self.remaining_at(now).map(|_| ())
+    }
+}
+
+/// Native durable clock state for a persistent enrollment. The adapter must
+/// atomically reject observations older than the stored floor, and report
+/// success only once the observation is durable. A missing floor fails closed.
+/// The clock floor must remain available while the vault's revision metadata
+/// is retired during a coordinated save.
+pub trait PersistentQuickUnlockClock: Send + Sync {
+    fn record_observation(&self, enrollment_id: &str, observed_at: i64) -> bool;
 }
 
 /// Credential and opaque records produced after an authorized passphrase unlock.
@@ -77,6 +94,7 @@ pub struct IssuedPersistentQuickUnlock {
     pub credential: QuickUnlockCredential,
     pub sealed_record: Vec<u8>,
     pub metadata: Vec<u8>,
+    pub clock_floor_milliseconds: i64,
 }
 
 /// Session eligibility for a native client before it requests the biometric item.
@@ -129,6 +147,7 @@ impl MobileVaultSession {
             return Err(unavailable());
         }
         let encoded = metadata.encode()?;
+        let clock_floor_milliseconds = metadata.last_seen_at;
         unlocked.persistent_enrollment = Some(metadata);
         self.quick_unlock = None;
         Ok(IssuedPersistentQuickUnlock {
@@ -136,6 +155,7 @@ impl MobileVaultSession {
             credential: QuickUnlockCredential(credential),
             sealed_record,
             metadata: encoded,
+            clock_floor_milliseconds,
         })
     }
 
@@ -164,6 +184,7 @@ impl MobileVaultSession {
         sealed_record: &[u8],
         credential: QuickUnlockCredential,
         request: OpenMobileVaultRequest,
+        clock: Arc<dyn PersistentQuickUnlockClock>,
     ) -> Result<Vec<u8>, ApiError> {
         self.client
             .authorize(ApiOperation::PreparePersistentQuickUnlock)?;
@@ -172,7 +193,6 @@ impl MobileVaultSession {
         }
         let mut metadata = PersistentMetadata::decode(metadata)?;
         self.client.authorize_document(&request.document)?;
-        metadata.observe_time(now_millis()?)?;
         let bytes = request.encrypted_vault.as_bytes();
         if metadata.document != request.document
             || metadata.record_digest != encrypted_vault_digest(sealed_record)
@@ -180,6 +200,7 @@ impl MobileVaultSession {
         {
             return Err(unavailable());
         }
+        metadata.checkpoint(clock.as_ref(), now_millis()?)?;
 
         let passphrase = PersistentQuickUnlockRecord::unseal(
             sealed_record,
@@ -190,12 +211,17 @@ impl MobileVaultSession {
         drop(credential);
         let (meta, entries) =
             core_vault::open_vault_bytes(bytes, &passphrase).map_err(|_| unavailable())?;
-        metadata.observe_time(now_millis()?)?;
+        let now = now_millis()?;
+        metadata.checkpoint(clock.as_ref(), now)?;
+        metadata.last_seen_at = now;
         let encoded = metadata.encode()?;
         self.state = MobileVaultSessionState::PendingPersistentQuickUnlock(UnlockedMobileVault {
             document: request.document,
             master_password: passphrase,
-            authentication: Authentication::PersistentQuickUnlock(QuickUnlockWindow::start()),
+            authentication: Authentication::PersistentQuickUnlock(
+                QuickUnlockWindow::start(),
+                clock,
+            ),
             committed_digest: Some(metadata.vault_digest),
             pending_digest: None,
             meta,
@@ -217,7 +243,7 @@ impl MobileVaultSession {
         let MobileVaultSessionState::PendingPersistentQuickUnlock(_) = &self.state else {
             return Err(unavailable());
         };
-        let MobileVaultSessionState::PendingPersistentQuickUnlock(mut unlocked) =
+        let MobileVaultSessionState::PendingPersistentQuickUnlock(unlocked) =
             core::mem::replace(&mut self.state, MobileVaultSessionState::Empty)
         else {
             unreachable!("pending state was checked before committing")
@@ -225,12 +251,11 @@ impl MobileVaultSession {
         let supplied = PersistentMetadata::decode(committed_metadata)?;
         let expected = unlocked
             .persistent_enrollment
-            .as_mut()
+            .as_ref()
             .ok_or_else(unavailable)?;
         if supplied != *expected {
             return Err(unavailable());
         }
-        expected.observe_time(now_millis()?)?;
         let summary = mobile_summary(&unlocked.meta, unlocked.entries.len());
         self.state = MobileVaultSessionState::Unlocked(unlocked);
         Ok(summary)
@@ -249,7 +274,9 @@ impl MobileVaultSession {
             .committed_digest
             .filter(|_| !unlocked.dirty)
             .ok_or_else(unavailable)?;
-        metadata.observe_time(now_millis()?)?;
+        if matches!(unlocked.authentication, Authentication::Passphrase(_)) {
+            metadata.observe_time(now_millis()?)?;
+        }
         metadata.document.revision = unlocked.document.revision.clone();
         metadata.vault_digest = digest;
         metadata.encode().map(Some)
@@ -271,7 +298,7 @@ impl MobileVaultSession {
         {
             if matches!(
                 unlocked.authentication,
-                Authentication::PersistentQuickUnlock(_)
+                Authentication::PersistentQuickUnlock(..)
             ) {
                 self.clear();
             } else {
@@ -282,12 +309,19 @@ impl MobileVaultSession {
     }
 
     pub(super) fn persistent_access_expired(&mut self) -> bool {
+        self.persistent_access_expired_at(now_millis)
+    }
+
+    fn persistent_access_expired_at(
+        &mut self,
+        now: impl FnOnce() -> Result<i64, ApiError>,
+    ) -> bool {
         let (unlocked, pending) = match &mut self.state {
             MobileVaultSessionState::Unlocked(vault) => (vault, false),
             MobileVaultSessionState::PendingPersistentQuickUnlock(vault) => (vault, true),
             _ => return false,
         };
-        let Authentication::PersistentQuickUnlock(window) = unlocked.authentication else {
+        let Authentication::PersistentQuickUnlock(window, clock) = &unlocked.authentication else {
             return false;
         };
         let Some(metadata) = unlocked.persistent_enrollment.as_mut() else {
@@ -296,11 +330,16 @@ impl MobileVaultSession {
         if window.expired() {
             return true;
         }
-        match now_millis() {
-            Ok(now) if pending => metadata.remaining_at(now).is_err(),
-            Ok(now) => metadata.observe_time(now).is_err(),
-            Err(_) => true,
+        let Ok(now) = now() else { return true };
+        if metadata.checkpoint(clock.as_ref(), now).is_err() {
+            return true;
         }
+        // While staged, the expected payload remains exactly the one returned
+        // to the adapter. The clock callback commits newer observations separately.
+        if !pending {
+            metadata.last_seen_at = now;
+        }
+        false
     }
 }
 
@@ -318,13 +357,39 @@ fn unix_millis(time: SystemTime) -> Result<i64, ApiError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
     use super::*;
     use crate::mobile_session::tests::unique_test_secret;
     use crate::mobile_session::{
         CommitMobileVaultWriteRequest, CreateMobileVaultRequest, DocumentRevision,
         MobileDocumentAccess, MobileSessionPhase, PrepareMobileVaultSaveRequest,
     };
-    use crate::{ClientKind, ErrorCode, SecretString};
+    use crate::{ClientKind, CreateEntryRequest, ErrorCode, SecretString};
+
+    struct TestClock {
+        enrollment_id: String,
+        persisted_floor: AtomicI64,
+    }
+
+    impl PersistentQuickUnlockClock for TestClock {
+        fn record_observation(&self, enrollment_id: &str, observed_at: i64) -> bool {
+            enrollment_id == self.enrollment_id
+                && self
+                    .persisted_floor
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |floor| {
+                        (floor > 0 && observed_at >= floor).then_some(observed_at)
+                    })
+                    .is_ok()
+        }
+    }
+
+    fn clock(issued: &IssuedPersistentQuickUnlock) -> Arc<TestClock> {
+        Arc::new(TestClock {
+            enrollment_id: issued.enrollment_id.clone(),
+            persisted_floor: AtomicI64::new(issued.clock_floor_milliseconds),
+        })
+    }
 
     fn new_session() -> MobileVaultSession {
         MobileVaultSession::new(ClientKind::IosApp).unwrap()
@@ -373,6 +438,7 @@ mod tests {
     #[test]
     fn cold_start_stays_sealed_until_metadata_is_committed() {
         let (_, request, issued) = enrolled();
+        let clock = clock(&issued);
         let mut session = new_session();
         let info = session
             .inspect_persistent_quick_unlock(&issued.metadata)
@@ -389,6 +455,7 @@ mod tests {
                 &issued.sealed_record,
                 transport(&issued),
                 request,
+                clock.clone(),
             )
             .unwrap();
         assert_eq!(session.status().unwrap().phase, MobileSessionPhase::Locked);
@@ -407,6 +474,7 @@ mod tests {
                 &issued.sealed_record,
                 transport(&issued),
                 request_again,
+                clock,
             )
             .unwrap();
         session.commit_persistent_quick_unlock(&metadata).unwrap();
@@ -421,6 +489,7 @@ mod tests {
     #[test]
     fn committed_save_rebinds_the_record_and_rejects_the_past_revision() {
         let (mut original, old_request, issued) = enrolled();
+        let clock = clock(&issued);
         let save = original
             .prepare_save(PrepareMobileVaultSaveRequest {
                 observed_revision: old_request.document.revision.clone(),
@@ -440,6 +509,7 @@ mod tests {
                 &issued.sealed_record,
                 transport(&issued),
                 old_request,
+                clock.clone(),
             )
             .is_err());
         let metadata = fresh
@@ -451,6 +521,7 @@ mod tests {
                     document: document("saved"),
                     encrypted_vault: save.encrypted_vault,
                 },
+                clock,
             )
             .unwrap();
         assert!(fresh.commit_persistent_quick_unlock(&metadata).is_ok());
@@ -479,6 +550,7 @@ mod tests {
     #[test]
     fn mismatched_records_documents_and_credentials_stay_sealed() {
         let (_, request, issued) = enrolled();
+        let clock = clock(&issued);
         let mut session = new_session();
         let mut different_document = request.document.clone();
         different_document.handle = MobileDocumentHandle::new("switched-vault").unwrap();
@@ -496,6 +568,7 @@ mod tests {
                 &issued.sealed_record,
                 transport(&issued),
                 switched,
+                clock.clone(),
             )
             .is_err());
         let other_key = QuickUnlockCredential::from_bytes(vec![0; 32]).unwrap();
@@ -505,6 +578,7 @@ mod tests {
                 &issued.sealed_record,
                 other_key,
                 original(),
+                clock.clone(),
             )
             .is_err());
         assert!(session
@@ -513,8 +587,110 @@ mod tests {
                 b"other record",
                 transport(&issued),
                 original(),
+                clock,
             )
             .is_err());
+        assert_eq!(session.status().unwrap().phase, MobileSessionPhase::Empty);
+    }
+
+    #[test]
+    fn pending_clock_checkpoints_keep_the_staged_payload_and_reject_rollback() {
+        let (_, request, issued) = enrolled();
+        let clock = clock(&issued);
+        let mut session = new_session();
+        let metadata = session
+            .prepare_persistent_quick_unlock(
+                &issued.metadata,
+                &issued.sealed_record,
+                transport(&issued),
+                request,
+                clock.clone(),
+            )
+            .unwrap();
+        let observed_at = PersistentMetadata::decode(&metadata).unwrap().last_seen_at + 60_000;
+        assert!(!session.persistent_access_expired_at(|| Ok(observed_at)));
+        assert_eq!(clock.persisted_floor.load(Ordering::SeqCst), observed_at);
+        let MobileVaultSessionState::PendingPersistentQuickUnlock(unlocked) = &session.state else {
+            panic!("the staged vault should stay sealed");
+        };
+        assert_eq!(
+            unlocked
+                .persistent_enrollment
+                .as_ref()
+                .unwrap()
+                .encode()
+                .unwrap(),
+            metadata
+        );
+        assert!(session.commit_persistent_quick_unlock(&metadata).is_err());
+        assert_eq!(session.status().unwrap().phase, MobileSessionPhase::Empty);
+    }
+
+    #[test]
+    fn a_dirty_sessions_clock_floor_survives_restart_without_a_vault_save() {
+        let (_, request, issued) = enrolled();
+        let restored = OpenMobileVaultRequest {
+            document: request.document.clone(),
+            encrypted_vault: request.encrypted_vault.clone(),
+        };
+        let clock = clock(&issued);
+        let mut session = new_session();
+        let metadata = session
+            .prepare_persistent_quick_unlock(
+                &issued.metadata,
+                &issued.sealed_record,
+                transport(&issued),
+                request,
+                clock.clone(),
+            )
+            .unwrap();
+        session.commit_persistent_quick_unlock(&metadata).unwrap();
+        session
+            .create_entry(CreateEntryRequest {
+                title: "Synthetic dirty entry".into(),
+                username: String::new(),
+                password: SecretString::new(unique_test_secret()),
+                collection: None,
+                url: None,
+                notes: None,
+                tags: Vec::new(),
+            })
+            .unwrap();
+        assert!(session.update_persistent_quick_unlock().is_err());
+        let observed_at = PersistentMetadata::decode(&metadata).unwrap().last_seen_at + 60_000;
+        assert!(!session.persistent_access_expired_at(|| Ok(observed_at)));
+        drop(session);
+
+        let mut fresh = new_session();
+        assert!(fresh
+            .prepare_persistent_quick_unlock(
+                &metadata,
+                &issued.sealed_record,
+                transport(&issued),
+                restored,
+                clock,
+            )
+            .is_err());
+        assert_eq!(fresh.status().unwrap().phase, MobileSessionPhase::Empty);
+    }
+
+    #[test]
+    fn persistent_reads_seal_the_vault_when_clock_storage_is_unavailable() {
+        let (_, request, issued) = enrolled();
+        let clock = clock(&issued);
+        let mut session = new_session();
+        let metadata = session
+            .prepare_persistent_quick_unlock(
+                &issued.metadata,
+                &issued.sealed_record,
+                transport(&issued),
+                request,
+                clock.clone(),
+            )
+            .unwrap();
+        session.commit_persistent_quick_unlock(&metadata).unwrap();
+        clock.persisted_floor.store(0, Ordering::SeqCst);
+        assert_eq!(session.summary().unwrap_err().code, ErrorCode::VaultLocked);
         assert_eq!(session.status().unwrap().phase, MobileSessionPhase::Empty);
     }
 

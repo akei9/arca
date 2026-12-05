@@ -46,7 +46,7 @@ storage. The sealed record is local auxiliary data outside the KDBX file.
 A separate device-only Keychain item holds the current enrollment metadata
 under the app's Keychain access group. It records the enrollment ID, the digest
 of the sealed record, the opaque document registration, the last committed KDBX
-revision and encrypted-byte digest, and the passphrase and clock timestamps.
+revision and encrypted-byte digest, and the full-authentication timestamp.
 This item contains only metadata. Arca reads it fresh on redemption and treats
 it as the current reference for both document and enrollment state. This lets
 Arca reject a replay of an old sealed record or KDBX revision even when they
@@ -86,11 +86,15 @@ and reauthentication policy before unsealing and zeroizes secret buffers.
 For #47, start a proposed 30-day window at the last successful master-passphrase
 unlock or the first committed password-based creation. Face ID re-entry and app
 restarts keep that timestamp. Rust checks the window before using the protected
-credential and before publishing the unlocked session. Record the greatest
-previously accepted clock reading in the current Keychain metadata. Require the
-passphrase for missing, malformed, future-dated, or detectably rolled-back time
-state. Within a running process, use a suspend-aware monotonic clock as an
-additional bound.
+credential and before publishing the unlocked session. Require the passphrase
+for missing, malformed, future-dated, or detectably rolled-back time state.
+The iOS adapter stores the greatest accepted reading in a device-only Keychain
+clock item keyed by enrollment ID. Rust requires the adapter
+to commit that reading before authorizing access, including while a restore
+is staged or the vault is dirty. This clock item stays available during the
+coordinated save that temporarily retires the document metadata. A missing
+or unwritable item seals the session. Within a running process, use a
+suspend-aware monotonic clock as an additional bound.
 
 The inactivity timer and limit on retaining unlocked contents apply to every
 unlocked session, including sessions opened with Face ID. A routine lock drops

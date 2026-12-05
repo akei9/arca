@@ -1,4 +1,5 @@
 use core::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use vault_core::quick_unlock::{QuickUnlockCredential as CoreCredential, SealedQuickUnlock};
@@ -6,7 +7,7 @@ use vault_core::quick_unlock::{QuickUnlockCredential as CoreCredential, SealedQu
 use super::{
     core_vault, encrypted_vault_digest, mobile_summary, ApiError, ApiOperation, ErrorCode,
     MobileDocument, MobileVaultSession, MobileVaultSessionState, MobileVaultSummary,
-    OpenMobileVaultRequest, UnlockedMobileVault,
+    OpenMobileVaultRequest, PersistentQuickUnlockClock, UnlockedMobileVault,
 };
 
 const QUICK_UNLOCK_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -45,7 +46,7 @@ pub(super) enum Authentication {
     Creating,
     Passphrase(QuickUnlockWindow),
     QuickUnlock(QuickUnlockWindow),
-    PersistentQuickUnlock(QuickUnlockWindow),
+    PersistentQuickUnlock(QuickUnlockWindow, Arc<dyn PersistentQuickUnlockClock>),
 }
 
 pub(super) struct QuickUnlockEnrollment {

@@ -43,7 +43,9 @@ mod persistent_quick_unlock;
 mod quick_unlock;
 
 use persistent_quick_unlock::PersistentMetadata;
-pub use persistent_quick_unlock::{IssuedPersistentQuickUnlock, PersistentQuickUnlockInfo};
+pub use persistent_quick_unlock::{
+    IssuedPersistentQuickUnlock, PersistentQuickUnlockClock, PersistentQuickUnlockInfo,
+};
 use quick_unlock::{Authentication, QuickUnlockBinding, QuickUnlockEnrollment, QuickUnlockWindow};
 pub use quick_unlock::{IssuedQuickUnlock, QuickUnlockCredential};
 
