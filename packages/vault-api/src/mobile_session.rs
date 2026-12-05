@@ -2209,7 +2209,7 @@ mod tests {
         }
     }
 
-    fn unique_test_secret() -> String {
+    pub(super) fn unique_test_secret() -> String {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock should be after unix epoch")

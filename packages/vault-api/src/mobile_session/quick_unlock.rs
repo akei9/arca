@@ -260,6 +260,7 @@ mod tests {
     use std::sync::OnceLock;
 
     use super::*;
+    use crate::mobile_session::tests::unique_test_secret;
     use crate::mobile_session::{
         CommitMobileVaultWriteRequest, CreateMobileVaultRequest, DocumentRevision,
         EncryptedVaultBytes, MobileDocumentAccess, MobileDocumentHandle, MobileDocumentKind,
@@ -267,7 +268,10 @@ mod tests {
     };
     use crate::{ClientKind, CreateEntryRequest, SecretString};
 
-    const PASSPHRASE: &str = "synthetic vault fixture for quick unlock";
+    fn fixture_passphrase() -> &'static SecretString {
+        static PASSPHRASE: OnceLock<SecretString> = OnceLock::new();
+        PASSPHRASE.get_or_init(|| SecretString::new(unique_test_secret()))
+    }
 
     fn document(revision: &str) -> MobileDocument {
         MobileDocument {
@@ -284,8 +288,11 @@ mod tests {
             document: document("initial"),
             encrypted_vault: VAULT
                 .get_or_init(|| {
-                    let (_, bytes) =
-                        core_vault::create_vault_bytes(PASSPHRASE, "Quick Unlock Fixture").unwrap();
+                    let (_, bytes) = core_vault::create_vault_bytes(
+                        fixture_passphrase().expose_secret(),
+                        "Quick Unlock Fixture",
+                    )
+                    .unwrap();
                     EncryptedVaultBytes::new(bytes)
                 })
                 .clone(),
@@ -295,7 +302,7 @@ mod tests {
     fn unlock(session: &mut MobileVaultSession) {
         session
             .unlock(UnlockMobileVaultRequest {
-                password: SecretString::new(PASSPHRASE.to_owned()),
+                password: fixture_passphrase().clone(),
             })
             .unwrap();
     }
@@ -322,7 +329,7 @@ mod tests {
         );
         assert!(session
             .unlock(UnlockMobileVaultRequest {
-                password: SecretString::new("wrong".to_owned())
+                password: SecretString::new(format!("{}-wrong", unique_test_secret()))
             })
             .is_err());
         assert!(session.issue_quick_unlock().is_err());
@@ -332,7 +339,7 @@ mod tests {
             .create(CreateMobileVaultRequest {
                 document: document("new"),
                 name: "Fixture".to_owned(),
-                password: SecretString::new(PASSPHRASE.to_owned()),
+                password: fixture_passphrase().clone(),
             })
             .unwrap();
         assert_eq!(
@@ -383,7 +390,7 @@ mod tests {
             .create_entry(CreateEntryRequest {
                 title: "Synthetic entry".to_owned(),
                 username: String::new(),
-                password: SecretString::new("synthetic entry fixture".to_owned()),
+                password: SecretString::new(unique_test_secret()),
                 collection: None,
                 url: None,
                 notes: None,
@@ -453,11 +460,13 @@ mod tests {
                 "rekeyed" => {
                     let (meta, entries) = core_vault::open_vault_bytes(
                         request.encrypted_vault.as_bytes(),
-                        PASSPHRASE,
+                        fixture_passphrase().expose_secret(),
                     )
                     .unwrap();
+                    let replacement =
+                        SecretString::new(format!("{}-rekeyed", unique_test_secret()));
                     request.encrypted_vault = EncryptedVaultBytes::new(
-                        core_vault::save_vault_bytes("new synthetic passphrase", &meta, &entries)
+                        core_vault::save_vault_bytes(replacement.expose_secret(), &meta, &entries)
                             .unwrap(),
                     );
                 }
