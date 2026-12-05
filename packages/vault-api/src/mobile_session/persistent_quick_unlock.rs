@@ -6,9 +6,9 @@ use vault_core::quick_unlock::PersistentQuickUnlockRecord;
 use super::quick_unlock::unavailable;
 use super::{
     core_vault, encrypted_vault_digest, mobile_summary, ApiError, ApiOperation, Authentication,
-    MobileDocument, MobileDocumentHandle, MobileVaultSession, MobileVaultSessionState,
-    MobileVaultSummary, OpenMobileVaultRequest, QuickUnlockCredential, QuickUnlockWindow,
-    UnlockedMobileVault,
+    MobileDocument, MobileDocumentHandle, MobileDocumentKind, MobileVaultSession,
+    MobileVaultSessionState, MobileVaultSummary, OpenMobileVaultRequest, QuickUnlockCredential,
+    QuickUnlockWindow, UnlockedMobileVault,
 };
 
 const METADATA_VERSION: u8 = 1;
@@ -36,7 +36,10 @@ impl PersistentMetadata {
             return Err(unavailable());
         }
         let metadata: Self = serde_json::from_slice(bytes).map_err(|_| unavailable())?;
-        if metadata.version != METADATA_VERSION || metadata.enrollment_id.len() != 36 {
+        if metadata.version != METADATA_VERSION
+            || metadata.enrollment_id.len() != 36
+            || metadata.document.kind != MobileDocumentKind::IosAppScoped
+        {
             return Err(unavailable());
         }
         Ok(metadata)
@@ -94,6 +97,9 @@ impl MobileVaultSession {
         let Authentication::Passphrase(window) = unlocked.authentication else {
             return Err(unavailable());
         };
+        if unlocked.document.kind != MobileDocumentKind::IosAppScoped {
+            return Err(unavailable());
+        }
         let vault_digest = unlocked
             .committed_digest
             .filter(|_| !unlocked.dirty)
@@ -316,8 +322,7 @@ mod tests {
     use crate::mobile_session::tests::unique_test_secret;
     use crate::mobile_session::{
         CommitMobileVaultWriteRequest, CreateMobileVaultRequest, DocumentRevision,
-        MobileDocumentAccess, MobileDocumentKind, MobileSessionPhase,
-        PrepareMobileVaultSaveRequest,
+        MobileDocumentAccess, MobileSessionPhase, PrepareMobileVaultSaveRequest,
     };
     use crate::{ClientKind, ErrorCode, SecretString};
 
@@ -511,5 +516,26 @@ mod tests {
             )
             .is_err());
         assert_eq!(session.status().unwrap().phase, MobileSessionPhase::Empty);
+    }
+
+    #[test]
+    fn security_scoped_documents_keep_session_only_quick_unlock() {
+        let mut session = new_session();
+        let mut provider_document = document("new");
+        provider_document.kind = MobileDocumentKind::IosSecurityScoped;
+        session
+            .create(CreateMobileVaultRequest {
+                document: provider_document,
+                password: SecretString::new(unique_test_secret()),
+                name: "Synthetic provider fixture".into(),
+            })
+            .unwrap();
+        session
+            .commit_write(CommitMobileVaultWriteRequest {
+                committed_revision: document("initial").revision,
+            })
+            .unwrap();
+        assert!(session.issue_persistent_quick_unlock().is_err());
+        assert!(session.issue_quick_unlock().is_ok());
     }
 }

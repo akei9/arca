@@ -63,7 +63,9 @@ and reauthentication policy before unsealing and zeroizes secret buffers.
 - Apple's `fileResourceIdentifierKey` is useful while comparing resources in
   the running system. It can change across system restarts. Qualify bookmark
   and document-provider behavior on a physical device before enabling durable
-  redemption for that provider. A stale, unverifiable, or mismatched grant
+  redemption for that provider. The initial implementation is limited to
+  app-scoped storage with a restorable registration and verified filesystem
+  identity. A stale, unverifiable, or mismatched grant
   requires the master passphrase. An explicit selection of another vault
   retires the previous enrollment before installing the new registration.
   Removing the saved document grant also retires the enrollment.

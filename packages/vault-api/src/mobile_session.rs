@@ -47,6 +47,7 @@ pub use persistent_quick_unlock::{IssuedPersistentQuickUnlock, PersistentQuickUn
 use quick_unlock::{Authentication, QuickUnlockBinding, QuickUnlockEnrollment, QuickUnlockWindow};
 pub use quick_unlock::{IssuedQuickUnlock, QuickUnlockCredential};
 
+/// Operations shared by both full mobile apps.
 pub const MOBILE_VAULT_SESSION_OPERATIONS: &[ApiOperation] = &[
     ApiOperation::CreateVault,
     ApiOperation::OpenVault,
