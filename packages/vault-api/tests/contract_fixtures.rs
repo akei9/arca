@@ -236,12 +236,17 @@ fn capability_fixture_round_trips() {
 
 #[test]
 fn desktop_app_has_the_full_initial_capability_surface() {
-    assert_eq!(ClientKind::DesktopApp.capabilities(), Capability::all());
+    let initial: Vec<_> = Capability::all()
+        .iter()
+        .copied()
+        .filter(|capability| *capability != Capability::QuickUnlock)
+        .collect();
+    assert_eq!(ClientKind::DesktopApp.capabilities(), initial);
 
-    for capability in Capability::all() {
-        assert!(ClientKind::DesktopApp.allows(*capability));
+    for capability in initial {
+        assert!(ClientKind::DesktopApp.allows(capability));
         ClientKind::DesktopApp
-            .require_capability(*capability)
+            .require_capability(capability)
             .expect("desktop app should receive every initial capability");
     }
 }
@@ -262,6 +267,7 @@ fn restricted_clients_deny_privileged_capabilities() {
         Capability::ExportKdbx,
         Capability::ReadHistory,
         Capability::DeletePermanent,
+        Capability::QuickUnlock,
     ];
 
     for client_kind in restricted_clients {
@@ -412,6 +418,38 @@ fn browser_and_autofill_surfaces_are_strict_subsets_of_desktop_app() {
                 .all(|capability| desktop_capabilities.contains(capability)),
             "{client_kind:?} should not receive any capability outside DesktopApp"
         );
+    }
+}
+
+#[test]
+fn quick_unlock_is_secret_bearing_and_reserved_for_full_mobile_apps() {
+    let operations = [
+        ApiOperation::IssueQuickUnlock,
+        ApiOperation::LockForQuickUnlock,
+        ApiOperation::RedeemQuickUnlock,
+        ApiOperation::RevokeQuickUnlock,
+    ];
+    let fixture = ClientKind::IosApp.granted_capabilities();
+    assert_fixture("ios_app_capabilities.json", &fixture);
+    assert_round_trip("ios_app_capabilities.json", fixture.clone());
+    assert_eq!(ClientKind::AndroidApp.capabilities(), fixture.capabilities);
+    assert!(Capability::QuickUnlock.carries_plaintext_secret());
+    assert!(Capability::all().contains(&Capability::QuickUnlock));
+
+    for operation in operations {
+        assert_eq!(operation.required_capability(), Capability::QuickUnlock);
+        for client in [
+            ClientKind::DesktopApp,
+            ClientKind::BrowserExtension,
+            ClientKind::IosAutofillExtension,
+            ClientKind::AndroidAutofillService,
+            ClientKind::FutureSyncServer,
+        ] {
+            assert_eq!(
+                client.require_operation(operation).unwrap_err().code,
+                ErrorCode::CapabilityDenied
+            );
+        }
     }
 }
 

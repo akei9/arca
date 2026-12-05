@@ -28,6 +28,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use vault_core::entry::{self as core_entry, EntryPatch, DEFAULT_ENTRY_REVISION_LIMIT};
+use vault_core::quick_unlock::encrypted_vault_digest;
 use vault_core::types::{EntryRevision, VaultEntry, VaultMeta};
 use vault_core::vault as core_vault;
 use vault_core::VaultError;
@@ -38,11 +39,20 @@ use crate::{
     RevealedSecret, RevisionView, SecretString,
 };
 
+mod quick_unlock;
+
+use quick_unlock::{Authentication, QuickUnlockBinding, QuickUnlockEnrollment, QuickUnlockWindow};
+pub use quick_unlock::{IssuedQuickUnlock, QuickUnlockCredential};
+
 pub const MOBILE_VAULT_SESSION_OPERATIONS: &[ApiOperation] = &[
     ApiOperation::CreateVault,
     ApiOperation::OpenVault,
     ApiOperation::UnlockVault,
     ApiOperation::LockVault,
+    ApiOperation::IssueQuickUnlock,
+    ApiOperation::LockForQuickUnlock,
+    ApiOperation::RedeemQuickUnlock,
+    ApiOperation::RevokeQuickUnlock,
     ApiOperation::ReadVaultSummary,
     ApiOperation::ListEntries,
     ApiOperation::GetEntry,
@@ -394,11 +404,13 @@ impl fmt::Debug for PreparedMobileVaultWrite {
 pub struct MobileVaultSession {
     client: MobileSessionClient,
     state: MobileVaultSessionState,
+    quick_unlock: Option<QuickUnlockEnrollment>,
 }
 
 enum MobileVaultSessionState {
     Empty,
     Locked(LockedMobileVault),
+    QuickUnlockLocked(QuickUnlockBinding),
     Unlocked(UnlockedMobileVault),
 }
 
@@ -410,10 +422,12 @@ struct LockedMobileVault {
 struct UnlockedMobileVault {
     document: MobileDocument,
     master_password: Zeroizing<String>,
+    authentication: Authentication,
+    committed_digest: Option<[u8; 32]>,
+    pending_digest: Option<[u8; 32]>,
     meta: VaultMeta,
     entries: Vec<VaultEntry>,
     dirty: bool,
-    write_pending: bool,
 }
 
 impl MobileVaultSession {
@@ -421,6 +435,7 @@ impl MobileVaultSession {
         Ok(Self {
             client: MobileSessionClient::new(client_kind)?,
             state: MobileVaultSessionState::Empty,
+            quick_unlock: None,
         })
     }
 
@@ -444,6 +459,7 @@ impl MobileVaultSession {
         let (meta, encrypted_vault) =
             core_vault::create_vault_bytes(request.password.expose_secret(), request.name.as_str())
                 .map_err(|_| ApiError::stable(ErrorCode::SaveFailed))?;
+        let pending_digest = Some(encrypted_vault_digest(&encrypted_vault));
         let prepared_write = PreparedMobileVaultWrite {
             document_handle: request.document.handle.clone(),
             expected_revision: request.document.revision.clone(),
@@ -453,10 +469,12 @@ impl MobileVaultSession {
         self.state = MobileVaultSessionState::Unlocked(UnlockedMobileVault {
             document: request.document,
             master_password: Zeroizing::new(request.password.into_inner()),
+            authentication: Authentication::Creating,
+            committed_digest: None,
+            pending_digest,
             meta,
             entries: Vec::new(),
             dirty: true,
-            write_pending: true,
         });
 
         Ok(prepared_write)
@@ -468,6 +486,11 @@ impl MobileVaultSession {
     ) -> Result<MobileSessionStatus, ApiError> {
         self.client.authorize(ApiOperation::OpenVault)?;
         self.client.authorize_document(&request.document)?;
+        if matches!(&self.state, MobileVaultSessionState::QuickUnlockLocked(_))
+            || self.quick_unlock_window_expired()
+        {
+            self.clear();
+        }
         self.ensure_empty()?;
 
         self.state = MobileVaultSessionState::Locked(LockedMobileVault {
@@ -514,10 +537,12 @@ impl MobileVaultSession {
         self.state = MobileVaultSessionState::Unlocked(UnlockedMobileVault {
             document: locked.document,
             master_password: Zeroizing::new(request.password.into_inner()),
+            authentication: Authentication::Passphrase(QuickUnlockWindow::start()),
+            committed_digest: Some(encrypted_vault_digest(locked.encrypted_vault.as_bytes())),
+            pending_digest: None,
             meta,
             entries,
             dirty: false,
-            write_pending: false,
         });
 
         Ok(summary)
@@ -735,7 +760,9 @@ impl MobileVaultSession {
             encrypted_vault: EncryptedVaultBytes::new(encrypted_vault),
         };
 
-        self.unlocked_mut()?.write_pending = true;
+        self.unlocked_mut()?.pending_digest = Some(encrypted_vault_digest(
+            prepared_write.encrypted_vault.as_bytes(),
+        ));
         Ok(prepared_write)
     }
 
@@ -746,12 +773,16 @@ impl MobileVaultSession {
         self.authorize_existing_write(ApiOperation::SaveVault)?;
         let unlocked = self.unlocked_mut()?;
 
-        if !unlocked.write_pending {
-            return Err(ApiError::stable(ErrorCode::InvalidInput));
-        }
+        let digest = unlocked
+            .pending_digest
+            .take()
+            .ok_or_else(|| ApiError::stable(ErrorCode::InvalidInput))?;
 
         unlocked.document.revision = request.committed_revision;
-        unlocked.write_pending = false;
+        unlocked.committed_digest = Some(digest);
+        if matches!(unlocked.authentication, Authentication::Creating) {
+            unlocked.authentication = Authentication::Passphrase(QuickUnlockWindow::start());
+        }
         unlocked.dirty = false;
 
         Ok(self.status_unchecked())
@@ -761,11 +792,10 @@ impl MobileVaultSession {
         self.authorize_existing_write(ApiOperation::SaveVault)?;
         let unlocked = self.unlocked_mut()?;
 
-        if !unlocked.write_pending {
+        if unlocked.pending_digest.take().is_none() {
             return Err(ApiError::stable(ErrorCode::InvalidInput));
         }
 
-        unlocked.write_pending = false;
         unlocked.dirty = true;
         Err(ApiError::stable(ErrorCode::SaveFailed))
     }
@@ -797,7 +827,7 @@ impl MobileVaultSession {
     }
 
     fn ensure_no_pending_write(&self) -> Result<(), ApiError> {
-        if self.unlocked()?.write_pending {
+        if self.unlocked()?.pending_digest.is_some() {
             Err(ApiError::stable(ErrorCode::InvalidInput))
         } else {
             Ok(())
@@ -805,12 +835,13 @@ impl MobileVaultSession {
     }
 
     fn status_unchecked(&self) -> MobileSessionStatus {
+        if self.quick_unlock_window_expired() {
+            return self.sealed_status();
+        }
         match &self.state {
-            MobileVaultSessionState::Empty => MobileSessionStatus {
-                phase: MobileSessionPhase::Empty,
-                writable: false,
-                summary: None,
-            },
+            MobileVaultSessionState::Empty | MobileVaultSessionState::QuickUnlockLocked(_) => {
+                self.sealed_status()
+            }
             MobileVaultSessionState::Locked(locked) => MobileSessionStatus {
                 phase: MobileSessionPhase::Locked,
                 writable: locked.document.access == MobileDocumentAccess::ReadWrite,
@@ -828,21 +859,34 @@ impl MobileVaultSession {
         }
     }
 
+    fn sealed_status(&self) -> MobileSessionStatus {
+        MobileSessionStatus {
+            phase: if matches!(self.state, MobileVaultSessionState::Empty) {
+                MobileSessionPhase::Empty
+            } else {
+                MobileSessionPhase::Locked
+            },
+            writable: false,
+            summary: None,
+        }
+    }
+
     fn unlocked(&self) -> Result<&UnlockedMobileVault, ApiError> {
         match &self.state {
-            MobileVaultSessionState::Unlocked(unlocked) => Ok(unlocked),
-            MobileVaultSessionState::Empty | MobileVaultSessionState::Locked(_) => {
-                Err(ApiError::stable(ErrorCode::VaultLocked))
+            MobileVaultSessionState::Unlocked(unlocked) if !self.quick_unlock_window_expired() => {
+                Ok(unlocked)
             }
+            _ => Err(ApiError::stable(ErrorCode::VaultLocked)),
         }
     }
 
     fn unlocked_mut(&mut self) -> Result<&mut UnlockedMobileVault, ApiError> {
+        if self.quick_unlock_window_expired() {
+            self.clear();
+        }
         match &mut self.state {
             MobileVaultSessionState::Unlocked(unlocked) => Ok(unlocked),
-            MobileVaultSessionState::Empty | MobileVaultSessionState::Locked(_) => {
-                Err(ApiError::stable(ErrorCode::VaultLocked))
-            }
+            _ => Err(ApiError::stable(ErrorCode::VaultLocked)),
         }
     }
 
@@ -867,6 +911,7 @@ impl MobileVaultSession {
 
     fn clear(&mut self) {
         self.state = MobileVaultSessionState::Empty;
+        self.quick_unlock = None;
     }
 }
 
@@ -1143,7 +1188,9 @@ pub enum MobileFailureAction {
 
 pub fn failure_action(code: ErrorCode) -> MobileFailureAction {
     match code {
-        ErrorCode::InvalidPassword => MobileFailureAction::StayLocked,
+        ErrorCode::InvalidPassword | ErrorCode::QuickUnlockUnavailable => {
+            MobileFailureAction::StayLocked
+        }
         ErrorCode::CorruptedVault
         | ErrorCode::FileNotFound
         | ErrorCode::DocumentPermissionLost
@@ -2031,6 +2078,7 @@ mod tests {
         let mut session = MobileVaultSession {
             client: denied_client,
             state: MobileVaultSessionState::Empty,
+            quick_unlock: None,
         };
 
         assert_denied(session.status());
@@ -2044,6 +2092,14 @@ mod tests {
             password: SecretString::new(unique_test_secret()),
         }));
         assert_denied(session.lock());
+        assert_denied(session.issue_quick_unlock());
+        assert_denied(session.lock_for_quick_unlock());
+        assert_denied(session.redeem_quick_unlock(
+            "test-enrollment",
+            QuickUnlockCredential::from_bytes(vec![0; 32]).unwrap(),
+            open_request(EncryptedVaultBytes::new(vec![1])),
+        ));
+        assert_denied(session.revoke_quick_unlock("test-enrollment"));
         assert_denied(session.summary());
         assert_denied(session.list_entries());
         assert_denied(session.get_entry("entry-id"));

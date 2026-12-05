@@ -1,0 +1,16 @@
+{
+  "clientKind": "iosApp",
+  "capabilities": [
+    "unlock",
+    "readMeta",
+    "revealSecret",
+    "copySecret",
+    "mutateEntry",
+    "createVault",
+    "changeKdf",
+    "exportKdbx",
+    "readHistory",
+    "deletePermanent",
+    "quickUnlock"
+  ]
+}

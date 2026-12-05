@@ -9,8 +9,8 @@
 //! | --- | --- |
 //! | `DesktopApp` | all initial capabilities |
 //! | `BrowserExtension` | `Unlock`, `ReadMeta`, `CopySecret` |
-//! | `IosApp` | all initial capabilities except `ExportPlaintext` |
-//! | `AndroidApp` | all initial capabilities except `ExportPlaintext` |
+//! | `IosApp` | all initial capabilities except `ExportPlaintext`, plus `QuickUnlock` |
+//! | `AndroidApp` | all initial capabilities except `ExportPlaintext`, plus `QuickUnlock` |
 //! | `IosAutofillExtension` | `Unlock`, `ReadMeta`, `CopySecret` |
 //! | `AndroidAutofillService` | `Unlock`, `ReadMeta`, `CopySecret` |
 //! | `FutureSyncServer` | none; sync is ciphertext-only and outside this plaintext API surface |
@@ -335,6 +335,20 @@ impl fmt::Debug for GeneratedSecret {
     }
 }
 
+const DESKTOP_CAPABILITIES: &[Capability] = &[
+    Capability::Unlock,
+    Capability::ReadMeta,
+    Capability::RevealSecret,
+    Capability::CopySecret,
+    Capability::MutateEntry,
+    Capability::CreateVault,
+    Capability::ChangeKdf,
+    Capability::ExportPlaintext,
+    Capability::ExportKdbx,
+    Capability::ReadHistory,
+    Capability::DeletePermanent,
+];
+
 const ALL_CAPABILITIES: &[Capability] = &[
     Capability::Unlock,
     Capability::ReadMeta,
@@ -347,6 +361,7 @@ const ALL_CAPABILITIES: &[Capability] = &[
     Capability::ExportKdbx,
     Capability::ReadHistory,
     Capability::DeletePermanent,
+    Capability::QuickUnlock,
 ];
 
 const BROWSER_EXTENSION_CAPABILITIES: &[Capability] = &[
@@ -366,6 +381,7 @@ const MOBILE_APP_CAPABILITIES: &[Capability] = &[
     Capability::ExportKdbx,
     Capability::ReadHistory,
     Capability::DeletePermanent,
+    Capability::QuickUnlock,
 ];
 
 const AUTOFILL_CAPABILITIES: &[Capability] = &[
@@ -392,7 +408,7 @@ impl ClientKind {
     /// Returns the capabilities granted to this client by the public API policy.
     pub fn capabilities(self) -> &'static [Capability] {
         match self {
-            Self::DesktopApp => ALL_CAPABILITIES,
+            Self::DesktopApp => DESKTOP_CAPABILITIES,
             Self::BrowserExtension => BROWSER_EXTENSION_CAPABILITIES,
             Self::IosApp | Self::AndroidApp => MOBILE_APP_CAPABILITIES,
             Self::IosAutofillExtension | Self::AndroidAutofillService => AUTOFILL_CAPABILITIES,
@@ -474,6 +490,10 @@ pub enum ApiOperation {
     ExportKdbx,
     ReadHistory,
     DeletePermanent,
+    IssueQuickUnlock,
+    LockForQuickUnlock,
+    RedeemQuickUnlock,
+    RevokeQuickUnlock,
 }
 
 impl ApiOperation {
@@ -499,6 +519,10 @@ impl ApiOperation {
             Self::ExportKdbx => Capability::ExportKdbx,
             Self::ReadHistory => Capability::ReadHistory,
             Self::DeletePermanent => Capability::DeletePermanent,
+            Self::IssueQuickUnlock
+            | Self::LockForQuickUnlock
+            | Self::RedeemQuickUnlock
+            | Self::RevokeQuickUnlock => Capability::QuickUnlock,
         }
     }
 }
@@ -517,6 +541,7 @@ pub enum Capability {
     ExportKdbx,
     ReadHistory,
     DeletePermanent,
+    QuickUnlock,
 }
 
 impl Capability {
@@ -531,6 +556,7 @@ impl Capability {
         matches!(
             self,
             Self::Unlock
+                | Self::QuickUnlock
                 | Self::RevealSecret
                 | Self::CopySecret
                 | Self::MutateEntry
@@ -554,6 +580,7 @@ impl Capability {
             Self::ExportKdbx => "exportKdbx",
             Self::ReadHistory => "readHistory",
             Self::DeletePermanent => "deletePermanent",
+            Self::QuickUnlock => "quickUnlock",
         }
     }
 }
@@ -633,6 +660,7 @@ pub enum ErrorCode {
     DocumentReadOnly,
     ExternalFileChanged,
     SaveFailed,
+    QuickUnlockUnavailable,
 }
 
 impl fmt::Display for ErrorCode {
@@ -653,6 +681,7 @@ impl fmt::Display for ErrorCode {
             Self::DocumentReadOnly => "document_read_only",
             Self::ExternalFileChanged => "external_file_changed",
             Self::SaveFailed => "save_failed",
+            Self::QuickUnlockUnavailable => "quick_unlock_unavailable",
         };
 
         f.write_str(code)
@@ -677,6 +706,9 @@ impl ErrorCode {
             Self::DocumentReadOnly => "Document is read-only",
             Self::ExternalFileChanged => "Vault file changed outside Arca",
             Self::SaveFailed => "Unable to save vault",
+            Self::QuickUnlockUnavailable => {
+                "Quick unlock unavailable. Enter the master passphrase."
+            }
         }
     }
 }

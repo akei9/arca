@@ -51,6 +51,7 @@ export type ErrorCode =
   | 'document_read_only'
   | 'external_file_changed'
   | 'save_failed'
+  | 'quick_unlock_unavailable'
   | 'preferences_unavailable';
 
 export interface ContractVersions {

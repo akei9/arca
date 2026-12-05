@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-03
 decision-makers: ["akei9"]
 related: ["#269", "akei9/arca-mobile#46", "akei9/arca-mobile#47", "#337"]
@@ -10,6 +10,7 @@ related: ["#269", "akei9/arca-mobile#46", "akei9/arca-mobile#47", "#337"]
 ## Status History
 
 - 2026-12-03 - proposed for maintainer review in [#269](https://github.com/akei9/arca/issues/269).
+- 2026-12-05 - accepted by maintainer approval.
 
 ## Context
 
@@ -45,8 +46,8 @@ this record only. The record stays in process memory and the credential leaves
 Rust only through the explicit native bridge call. KDBX opens and writes
 continue through their existing passphrase, KDF, and encryption paths.
 
-The record binds the enrollment to the registered document handle, platform
-document identity when available, and the last committed revision and SHA-256
+The record binds the enrollment to the registered document handle and the
+last committed revision and SHA-256
 digest of the encrypted KDBX bytes. The native adapter re-reads the selected
 file under document coordination before redeeming. Rust checks the binding
 and deadline before unsealing, then authenticates and opens those same bytes
@@ -61,8 +62,8 @@ A different document handle, changed bytes outside Arca's coordinated write,
 detected file replacement, denied access, or changes to the master passphrase
 or KDF policy invalidate the enrollment. A byte-identical replacement
 presented with the same identity and revision is indistinguishable at this
-boundary. The adapter invalidates the registration when a document provider
-reports replacement.
+boundary. The adapter binds the handle to the platform document identity when
+available and invalidates the registration when the provider reports replacement.
 
 ## Credential Lifecycle
 
