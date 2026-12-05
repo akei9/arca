@@ -26,3 +26,4 @@ new ADR instead of editing the accepted record in place.
 | [0013](0013-browser-extension-autofill-threat-model.md) | accepted | Browser extension autofill threat model and permissions |
 | [0014](0014-mobile-security-model.md) | accepted | Mobile security model for storage, biometrics, and autofill |
 | [0015](0015-mobile-mvp-and-store-release.md) | accepted | Mobile MVP scope and store release checklist |
+| [0016](0016-local-quick-unlock-credential.md) | accepted | Local quick-unlock credential |
