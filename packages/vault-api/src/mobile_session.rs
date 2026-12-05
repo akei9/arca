@@ -401,6 +401,8 @@ impl fmt::Debug for PreparedMobileVaultWrite {
     }
 }
 
+/// A mobile vault session. Vault reads take exclusive access because observing
+/// quick-unlock expiry clears the vault and its enrollment.
 pub struct MobileVaultSession {
     client: MobileSessionClient,
     state: MobileVaultSessionState,
@@ -439,7 +441,7 @@ impl MobileVaultSession {
         })
     }
 
-    pub fn status(&self) -> Result<MobileSessionStatus, ApiError> {
+    pub fn status(&mut self) -> Result<MobileSessionStatus, ApiError> {
         self.client.authorize(ApiOperation::ReadVaultSummary)?;
         Ok(self.status_unchecked())
     }
@@ -450,6 +452,7 @@ impl MobileVaultSession {
     ) -> Result<PreparedMobileVaultWrite, ApiError> {
         self.client
             .authorize_write(ApiOperation::CreateVault, &request.document)?;
+        self.clear_expired_quick_unlock();
         self.ensure_empty()?;
 
         if request.name.trim().is_empty() {
@@ -486,9 +489,8 @@ impl MobileVaultSession {
     ) -> Result<MobileSessionStatus, ApiError> {
         self.client.authorize(ApiOperation::OpenVault)?;
         self.client.authorize_document(&request.document)?;
-        if matches!(&self.state, MobileVaultSessionState::QuickUnlockLocked(_))
-            || self.quick_unlock_window_expired()
-        {
+        self.clear_expired_quick_unlock();
+        if matches!(&self.state, MobileVaultSessionState::QuickUnlockLocked(_)) {
             self.clear();
         }
         self.ensure_empty()?;
@@ -506,6 +508,7 @@ impl MobileVaultSession {
         request: UnlockMobileVaultRequest,
     ) -> Result<MobileVaultSummary, ApiError> {
         self.client.authorize(ApiOperation::UnlockVault)?;
+        self.clear_expired_quick_unlock();
 
         let MobileVaultSessionState::Locked(locked) = &self.state else {
             return Err(ApiError::stable(ErrorCode::VaultLocked));
@@ -554,19 +557,19 @@ impl MobileVaultSession {
         Ok(self.status_unchecked())
     }
 
-    pub fn summary(&self) -> Result<MobileVaultSummary, ApiError> {
+    pub fn summary(&mut self) -> Result<MobileVaultSummary, ApiError> {
         self.client.authorize(ApiOperation::ReadVaultSummary)?;
         let unlocked = self.unlocked()?;
         Ok(mobile_summary(&unlocked.meta, unlocked.entries.len()))
     }
 
-    pub fn list_entries(&self) -> Result<Vec<EntryView>, ApiError> {
+    pub fn list_entries(&mut self) -> Result<Vec<EntryView>, ApiError> {
         self.client.authorize(ApiOperation::ListEntries)?;
         let unlocked = self.unlocked()?;
         Ok(unlocked.entries.iter().map(entry_view).collect())
     }
 
-    pub fn get_entry(&self, entry_id: &str) -> Result<EntryView, ApiError> {
+    pub fn get_entry(&mut self, entry_id: &str) -> Result<EntryView, ApiError> {
         self.client.authorize(ApiOperation::GetEntry)?;
         self.unlocked()?
             .entries
@@ -576,7 +579,7 @@ impl MobileVaultSession {
             .ok_or_else(|| ApiError::stable(ErrorCode::NotFound))
     }
 
-    pub fn search_entries(&self, query: &str) -> Result<Vec<EntryView>, ApiError> {
+    pub fn search_entries(&mut self, query: &str) -> Result<Vec<EntryView>, ApiError> {
         self.client.authorize(ApiOperation::SearchEntries)?;
         let unlocked = self.unlocked()?;
 
@@ -587,19 +590,19 @@ impl MobileVaultSession {
     }
 
     /// Computes local audit findings without returning inspected passwords.
-    pub fn audit_findings(&self) -> Result<Vec<AuditFinding>, ApiError> {
+    pub fn audit_findings(&mut self) -> Result<Vec<AuditFinding>, ApiError> {
         self.client.authorize(ApiOperation::AuditVault)?;
         let unlocked = self.unlocked()?;
         Ok(build_audit_findings(&unlocked.entries, Utc::now()))
     }
 
-    pub fn reveal_secret(&self, entry_id: &str) -> Result<RevealedSecret, ApiError> {
+    pub fn reveal_secret(&mut self, entry_id: &str) -> Result<RevealedSecret, ApiError> {
         self.client.authorize(ApiOperation::RevealSecret)?;
         let entry = self.find_entry(entry_id)?;
         Ok(RevealedSecret::new(entry.password.clone()))
     }
 
-    pub fn copy_secret(&self, entry_id: &str) -> Result<SecretForCopy, ApiError> {
+    pub fn copy_secret(&mut self, entry_id: &str) -> Result<SecretForCopy, ApiError> {
         self.client.authorize(ApiOperation::CopySecret)?;
         let entry = self.find_entry(entry_id)?;
         Ok(SecretForCopy::new(SecretString::new(
@@ -607,7 +610,7 @@ impl MobileVaultSession {
         )))
     }
 
-    pub fn entry_history(&self, entry_id: &str) -> Result<Vec<RevisionView>, ApiError> {
+    pub fn entry_history(&mut self, entry_id: &str) -> Result<Vec<RevisionView>, ApiError> {
         self.client.authorize(ApiOperation::ReadHistory)?;
         let entry = self.find_entry(entry_id)?;
 
@@ -628,7 +631,7 @@ impl MobileVaultSession {
     }
 
     pub fn reveal_revision_secret(
-        &self,
+        &mut self,
         entry_id: &str,
         revision_index: usize,
     ) -> Result<RevealedSecret, ApiError> {
@@ -638,7 +641,7 @@ impl MobileVaultSession {
     }
 
     pub fn copy_revision_secret(
-        &self,
+        &mut self,
         entry_id: &str,
         revision_index: usize,
     ) -> Result<SecretForCopy, ApiError> {
@@ -812,10 +815,11 @@ impl MobileVaultSession {
         Err(ApiError::stable(ErrorCode::FileNotFound))
     }
 
-    fn authorize_existing_write(&self, operation: ApiOperation) -> Result<(), ApiError> {
-        self.client.authorize(operation)?;
+    fn authorize_existing_write(&mut self, operation: ApiOperation) -> Result<(), ApiError> {
+        let client = self.client;
+        client.authorize(operation)?;
         let unlocked = self.unlocked()?;
-        self.client.authorize_write(operation, &unlocked.document)
+        client.authorize_write(operation, &unlocked.document)
     }
 
     fn ensure_empty(&self) -> Result<(), ApiError> {
@@ -826,7 +830,7 @@ impl MobileVaultSession {
         }
     }
 
-    fn ensure_no_pending_write(&self) -> Result<(), ApiError> {
+    fn ensure_no_pending_write(&mut self) -> Result<(), ApiError> {
         if self.unlocked()?.pending_digest.is_some() {
             Err(ApiError::stable(ErrorCode::InvalidInput))
         } else {
@@ -834,10 +838,8 @@ impl MobileVaultSession {
         }
     }
 
-    fn status_unchecked(&self) -> MobileSessionStatus {
-        if self.quick_unlock_window_expired() {
-            return self.sealed_status();
-        }
+    fn status_unchecked(&mut self) -> MobileSessionStatus {
+        self.clear_expired_quick_unlock();
         match &self.state {
             MobileVaultSessionState::Empty | MobileVaultSessionState::QuickUnlockLocked(_) => {
                 self.sealed_status()
@@ -871,26 +873,19 @@ impl MobileVaultSession {
         }
     }
 
-    fn unlocked(&self) -> Result<&UnlockedMobileVault, ApiError> {
-        match &self.state {
-            MobileVaultSessionState::Unlocked(unlocked) if !self.quick_unlock_window_expired() => {
-                Ok(unlocked)
-            }
-            _ => Err(ApiError::stable(ErrorCode::VaultLocked)),
-        }
+    fn unlocked(&mut self) -> Result<&UnlockedMobileVault, ApiError> {
+        self.unlocked_mut().map(|unlocked| &*unlocked)
     }
 
     fn unlocked_mut(&mut self) -> Result<&mut UnlockedMobileVault, ApiError> {
-        if self.quick_unlock_window_expired() {
-            self.clear();
-        }
+        self.clear_expired_quick_unlock();
         match &mut self.state {
             MobileVaultSessionState::Unlocked(unlocked) => Ok(unlocked),
             _ => Err(ApiError::stable(ErrorCode::VaultLocked)),
         }
     }
 
-    fn find_entry(&self, entry_id: &str) -> Result<&VaultEntry, ApiError> {
+    fn find_entry(&mut self, entry_id: &str) -> Result<&VaultEntry, ApiError> {
         self.unlocked()?
             .entries
             .iter()
@@ -899,7 +894,7 @@ impl MobileVaultSession {
     }
 
     fn find_revision(
-        &self,
+        &mut self,
         entry_id: &str,
         revision_index: usize,
     ) -> Result<&EntryRevision, ApiError> {
@@ -1473,7 +1468,7 @@ mod tests {
 
     #[test]
     fn audit_requires_an_unlocked_full_app_session() {
-        let session =
+        let mut session =
             MobileVaultSession::new(ClientKind::IosApp).expect("session should be created");
 
         assert_eq!(

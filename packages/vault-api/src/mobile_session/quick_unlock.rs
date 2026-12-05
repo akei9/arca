@@ -100,7 +100,11 @@ impl MobileVaultSession {
         let Authentication::Passphrase(window) = unlocked.authentication else {
             return Err(unavailable());
         };
-        if unlocked.dirty || unlocked.committed_digest.is_none() || window.expired() {
+        if window.expired() {
+            self.clear();
+            return Err(unavailable());
+        }
+        if unlocked.dirty || unlocked.committed_digest.is_none() {
             return Err(unavailable());
         }
 
@@ -121,14 +125,11 @@ impl MobileVaultSession {
     /// Seal routine access. Ineligible sessions fall back to a full lock.
     pub fn lock_for_quick_unlock(&mut self) -> Result<Option<String>, ApiError> {
         self.client.authorize(ApiOperation::LockForQuickUnlock)?;
+        self.clear_expired_quick_unlock();
         let Some(enrollment) = &self.quick_unlock else {
             self.clear();
             return Ok(None);
         };
-        if enrollment.window.expired() {
-            self.clear();
-            return Ok(None);
-        }
         let enrollment_id = enrollment.sealed.enrollment_id().to_owned();
         if matches!(&self.state, MobileVaultSessionState::QuickUnlockLocked(_)) {
             return Ok(Some(enrollment_id));
@@ -154,6 +155,7 @@ impl MobileVaultSession {
         request: OpenMobileVaultRequest,
     ) -> Result<MobileVaultSummary, ApiError> {
         self.client.authorize(ApiOperation::RedeemQuickUnlock)?;
+        self.clear_expired_quick_unlock();
         let MobileVaultSessionState::QuickUnlockLocked(binding) = &self.state else {
             return Err(unavailable());
         };
@@ -218,21 +220,20 @@ impl MobileVaultSession {
     /// Revoke this enrollment before deleting the platform item. Ignore stale IDs.
     pub fn revoke_quick_unlock(&mut self, enrollment_id: &str) -> Result<(), ApiError> {
         self.client.authorize(ApiOperation::RevokeQuickUnlock)?;
+        self.clear_expired_quick_unlock();
         if self
             .quick_unlock
             .as_ref()
             .is_some_and(|enrollment| enrollment.sealed.enrollment_id() == enrollment_id)
         {
-            if self.quick_unlock_window_expired()
-                || matches!(
-                    &self.state,
-                    MobileVaultSessionState::QuickUnlockLocked(_)
-                        | MobileVaultSessionState::Unlocked(UnlockedMobileVault {
-                            authentication: Authentication::QuickUnlock(_),
-                            ..
-                        })
-                )
-            {
+            if matches!(
+                &self.state,
+                MobileVaultSessionState::QuickUnlockLocked(_)
+                    | MobileVaultSessionState::Unlocked(UnlockedMobileVault {
+                        authentication: Authentication::QuickUnlock(_),
+                        ..
+                    })
+            ) {
                 self.clear();
             } else {
                 self.quick_unlock = None;
@@ -241,13 +242,17 @@ impl MobileVaultSession {
         Ok(())
     }
 
-    pub(super) fn quick_unlock_window_expired(&self) -> bool {
-        self.quick_unlock
+    pub(super) fn clear_expired_quick_unlock(&mut self) {
+        if self
+            .quick_unlock
             .as_ref()
             .is_some_and(|grant| grant.window.expired())
             || matches!(&self.state, MobileVaultSessionState::Unlocked(UnlockedMobileVault {
                 authentication: Authentication::QuickUnlock(window), ..
             }) if window.expired())
+        {
+            self.clear();
+        }
     }
 }
 
@@ -508,6 +513,51 @@ mod tests {
             );
             assert_eq!(session.status().unwrap().phase, MobileSessionPhase::Empty);
         }
+    }
+
+    #[test]
+    fn status_discards_expired_vault_state_and_enrollment() {
+        for routine_lock in [false, true] {
+            let (mut session, issued) = enrolled();
+            if routine_lock {
+                session.lock_for_quick_unlock().unwrap();
+            }
+            session.quick_unlock.as_mut().unwrap().window.wall_start -= QUICK_UNLOCK_WINDOW;
+
+            let status = session.status().unwrap();
+            assert_eq!(status.phase, MobileSessionPhase::Empty);
+            assert!(status.summary.is_none());
+            assert!(matches!(session.state, MobileVaultSessionState::Empty));
+            assert!(session.quick_unlock.is_none());
+            assert_eq!(
+                session
+                    .redeem_quick_unlock(&issued.enrollment_id, transport(&issued), snapshot())
+                    .unwrap_err()
+                    .code,
+                ErrorCode::QuickUnlockUnavailable
+            );
+
+            session.open(snapshot()).unwrap();
+            unlock(&mut session);
+            assert!(session.summary().is_ok());
+        }
+    }
+
+    #[test]
+    fn secret_read_discards_expired_redeemed_session_without_status_poll() {
+        let (mut session, issued) = enrolled();
+        session.lock_for_quick_unlock().unwrap();
+        session
+            .redeem_quick_unlock(&issued.enrollment_id, transport(&issued), snapshot())
+            .unwrap();
+        session.quick_unlock.as_mut().unwrap().window.wall_start -= QUICK_UNLOCK_WINDOW;
+
+        assert_eq!(
+            session.reveal_secret("entry-id").unwrap_err().code,
+            ErrorCode::VaultLocked
+        );
+        assert!(matches!(session.state, MobileVaultSessionState::Empty));
+        assert!(session.quick_unlock.is_none());
     }
 
     #[test]
