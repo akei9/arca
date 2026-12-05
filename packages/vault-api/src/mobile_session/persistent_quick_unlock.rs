@@ -357,7 +357,7 @@ fn unix_millis(time: SystemTime) -> Result<i64, ApiError> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::Mutex;
 
     use super::*;
     use crate::mobile_session::tests::unique_test_secret;
@@ -369,25 +369,24 @@ mod tests {
 
     struct TestClock {
         enrollment_id: String,
-        persisted_floor: AtomicI64,
+        persisted_floor: Mutex<i64>,
     }
 
     impl PersistentQuickUnlockClock for TestClock {
         fn record_observation(&self, enrollment_id: &str, observed_at: i64) -> bool {
-            enrollment_id == self.enrollment_id
-                && self
-                    .persisted_floor
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |floor| {
-                        (floor > 0 && observed_at >= floor).then_some(observed_at)
-                    })
-                    .is_ok()
+            let mut floor = self.persisted_floor.lock().unwrap();
+            if enrollment_id != self.enrollment_id || *floor <= 0 || observed_at < *floor {
+                return false;
+            }
+            *floor = observed_at;
+            true
         }
     }
 
     fn clock(issued: &IssuedPersistentQuickUnlock) -> Arc<TestClock> {
         Arc::new(TestClock {
             enrollment_id: issued.enrollment_id.clone(),
-            persisted_floor: AtomicI64::new(issued.clock_floor_milliseconds),
+            persisted_floor: Mutex::new(issued.clock_floor_milliseconds),
         })
     }
 
@@ -609,7 +608,7 @@ mod tests {
             .unwrap();
         let observed_at = PersistentMetadata::decode(&metadata).unwrap().last_seen_at + 60_000;
         assert!(!session.persistent_access_expired_at(|| Ok(observed_at)));
-        assert_eq!(clock.persisted_floor.load(Ordering::SeqCst), observed_at);
+        assert_eq!(*clock.persisted_floor.lock().unwrap(), observed_at);
         let MobileVaultSessionState::PendingPersistentQuickUnlock(unlocked) = &session.state else {
             panic!("the staged vault should stay sealed");
         };
@@ -689,7 +688,7 @@ mod tests {
             )
             .unwrap();
         session.commit_persistent_quick_unlock(&metadata).unwrap();
-        clock.persisted_floor.store(0, Ordering::SeqCst);
+        *clock.persisted_floor.lock().unwrap() = 0;
         assert_eq!(session.summary().unwrap_err().code, ErrorCode::VaultLocked);
         assert_eq!(session.status().unwrap().phase, MobileSessionPhase::Empty);
     }
