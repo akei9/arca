@@ -7,7 +7,7 @@
 //! Native code owns document-picker permissions and I/O. An iOS adapter keeps
 //! its security-scoped URL/bookmark and an Android adapter keeps its persisted
 //! Storage Access Framework URI permission. Neither raw locator crosses this
-//! boundary. The adapter maps it to a process-local [`MobileDocumentHandle`],
+//! boundary. The adapter maps it to an opaque [`MobileDocumentHandle`],
 //! reads encrypted KDBX bytes while its permission is active, and supplies an
 //! opaque [`DocumentRevision`] derived from platform metadata. Rust owns the
 //! decrypted session, validates the revision before save preparation, and
@@ -39,8 +39,11 @@ use crate::{
     RevealedSecret, RevisionView, SecretString,
 };
 
+mod persistent_quick_unlock;
 mod quick_unlock;
 
+use persistent_quick_unlock::PersistentMetadata;
+pub use persistent_quick_unlock::{IssuedPersistentQuickUnlock, PersistentQuickUnlockInfo};
 use quick_unlock::{Authentication, QuickUnlockBinding, QuickUnlockEnrollment, QuickUnlockWindow};
 pub use quick_unlock::{IssuedQuickUnlock, QuickUnlockCredential};
 
@@ -413,6 +416,7 @@ enum MobileVaultSessionState {
     Empty,
     Locked(LockedMobileVault),
     QuickUnlockLocked(QuickUnlockBinding),
+    PendingPersistentQuickUnlock(UnlockedMobileVault),
     Unlocked(UnlockedMobileVault),
 }
 
@@ -425,6 +429,7 @@ struct UnlockedMobileVault {
     document: MobileDocument,
     master_password: Zeroizing<String>,
     authentication: Authentication,
+    persistent_enrollment: Option<PersistentMetadata>,
     committed_digest: Option<[u8; 32]>,
     pending_digest: Option<[u8; 32]>,
     meta: VaultMeta,
@@ -473,6 +478,7 @@ impl MobileVaultSession {
             document: request.document,
             master_password: Zeroizing::new(request.password.into_inner()),
             authentication: Authentication::Creating,
+            persistent_enrollment: None,
             committed_digest: None,
             pending_digest,
             meta,
@@ -541,6 +547,7 @@ impl MobileVaultSession {
             document: locked.document,
             master_password: Zeroizing::new(request.password.into_inner()),
             authentication: Authentication::Passphrase(QuickUnlockWindow::start()),
+            persistent_enrollment: None,
             committed_digest: Some(encrypted_vault_digest(locked.encrypted_vault.as_bytes())),
             pending_digest: None,
             meta,
@@ -841,9 +848,9 @@ impl MobileVaultSession {
     fn status_unchecked(&mut self) -> MobileSessionStatus {
         self.clear_expired_quick_unlock();
         match &self.state {
-            MobileVaultSessionState::Empty | MobileVaultSessionState::QuickUnlockLocked(_) => {
-                self.sealed_status()
-            }
+            MobileVaultSessionState::Empty
+            | MobileVaultSessionState::QuickUnlockLocked(_)
+            | MobileVaultSessionState::PendingPersistentQuickUnlock(_) => self.sealed_status(),
             MobileVaultSessionState::Locked(locked) => MobileSessionStatus {
                 phase: MobileSessionPhase::Locked,
                 writable: locked.document.access == MobileDocumentAccess::ReadWrite,

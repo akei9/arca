@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-05
 decision-makers: ["akei9"]
 related: ["#344", "akei9/arca-mobile#47", "akei9/arca-mobile#63", "akei9/arca-mobile#40"]
@@ -10,6 +10,7 @@ related: ["#344", "akei9/arca-mobile#47", "akei9/arca-mobile#63", "akei9/arca-mo
 ## Status History
 
 - 2026-12-05 - proposed for security review in [#344](https://github.com/akei9/arca/issues/344).
+- 2026-12-05 - accepted by maintainer approval of the persistent storage model.
 
 ## Context
 

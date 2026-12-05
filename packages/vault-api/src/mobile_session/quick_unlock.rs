@@ -16,7 +16,7 @@ const QUICK_UNLOCK_WINDOW: Duration = Duration::from_secs(10 * 60);
 #[derive(Clone, Copy)]
 pub(super) struct QuickUnlockWindow {
     monotonic_start: Instant,
-    wall_start: SystemTime,
+    pub(super) wall_start: SystemTime,
 }
 
 impl QuickUnlockWindow {
@@ -27,7 +27,7 @@ impl QuickUnlockWindow {
         }
     }
 
-    fn expired(self) -> bool {
+    pub(super) fn expired(self) -> bool {
         self.expired_at(Instant::now(), SystemTime::now())
     }
 
@@ -45,6 +45,7 @@ pub(super) enum Authentication {
     Creating,
     Passphrase(QuickUnlockWindow),
     QuickUnlock(QuickUnlockWindow),
+    PersistentQuickUnlock(QuickUnlockWindow),
 }
 
 pub(super) struct QuickUnlockEnrollment {
@@ -58,7 +59,7 @@ pub(super) struct QuickUnlockBinding {
 }
 
 /// A secret transported by the native adapter only to and from protected storage.
-pub struct QuickUnlockCredential(CoreCredential);
+pub struct QuickUnlockCredential(pub(super) CoreCredential);
 
 impl QuickUnlockCredential {
     /// Validate the length and erase the incoming transport buffer.
@@ -209,6 +210,7 @@ impl MobileVaultSession {
             document: request.document.clone(),
             master_password: passphrase,
             authentication: Authentication::QuickUnlock(window),
+            persistent_enrollment: None,
             committed_digest: Some(binding.digest),
             pending_digest: None,
             meta,
@@ -243,6 +245,10 @@ impl MobileVaultSession {
     }
 
     pub(super) fn clear_expired_quick_unlock(&mut self) {
+        if self.persistent_access_expired() {
+            self.clear();
+            return;
+        }
         if self
             .quick_unlock
             .as_ref()
@@ -256,7 +262,7 @@ impl MobileVaultSession {
     }
 }
 
-fn unavailable() -> ApiError {
+pub(super) fn unavailable() -> ApiError {
     ApiError::stable(ErrorCode::QuickUnlockUnavailable)
 }
 

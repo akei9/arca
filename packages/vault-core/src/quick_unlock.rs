@@ -1,4 +1,4 @@
-//! Seals the passphrase for one process-local quick-unlock enrollment.
+//! Seals a passphrase for one quick-unlock enrollment.
 
 use core::fmt;
 
@@ -6,6 +6,25 @@ use chacha20poly1305::{aead::AeadInOut, ChaCha20Poly1305, KeyInit, Nonce, Tag};
 use rand::{rngs::SysRng, TryRng};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
+
+const PERSISTENT_VERSION: u8 = 1;
+
+#[derive(Clone, Copy)]
+enum RecordScope {
+    Session,
+    PersistentV1,
+}
+
+impl RecordScope {
+    fn associated_data(self, enrollment_id: &str) -> Vec<u8> {
+        match self {
+            Self::Session => enrollment_id.as_bytes().to_vec(),
+            Self::PersistentV1 => {
+                format!("arca:ios:persistent-quick-unlock:1:{enrollment_id}").into_bytes()
+            }
+        }
+    }
+}
 
 /// A random wrapping key, scoped to one enrollment. Storage belongs to the platform.
 pub struct QuickUnlockCredential(Zeroizing<[u8; 32]>);
@@ -43,6 +62,7 @@ impl fmt::Display for QuickUnlockCredential {
 /// An authenticated, non-serializable in-memory record. The wrapping key is external.
 pub struct SealedQuickUnlock {
     enrollment_id: String,
+    scope: RecordScope,
     nonce: Nonce,
     ciphertext: Zeroizing<Vec<u8>>,
     tag: Tag,
@@ -50,6 +70,13 @@ pub struct SealedQuickUnlock {
 
 impl SealedQuickUnlock {
     pub fn seal(passphrase: &str) -> Option<(Self, QuickUnlockCredential)> {
+        Self::seal_in_scope(passphrase, RecordScope::Session)
+    }
+
+    fn seal_in_scope(
+        passphrase: &str,
+        scope: RecordScope,
+    ) -> Option<(Self, QuickUnlockCredential)> {
         let mut key = Zeroizing::new([0; 32]);
         SysRng.try_fill_bytes(key.as_mut()).ok()?;
         let mut nonce = Nonce::default();
@@ -63,7 +90,7 @@ impl SealedQuickUnlock {
         let tag = cipher
             .encrypt_inout_detached(
                 &nonce,
-                enrollment_id.as_bytes(),
+                &scope.associated_data(&enrollment_id),
                 ciphertext.as_mut_slice().into(),
             )
             .ok()?;
@@ -71,6 +98,7 @@ impl SealedQuickUnlock {
         Some((
             Self {
                 enrollment_id,
+                scope,
                 nonce,
                 ciphertext,
                 tag,
@@ -89,7 +117,7 @@ impl SealedQuickUnlock {
         cipher
             .decrypt_inout_detached(
                 &self.nonce,
-                self.enrollment_id.as_bytes(),
+                &self.scope.associated_data(&self.enrollment_id),
                 bytes.as_mut_slice().into(),
                 &self.tag,
             )
@@ -103,6 +131,54 @@ impl SealedQuickUnlock {
                 None
             }
         }
+    }
+}
+
+/// A device-local sealed record. The wrapping credential belongs in protected
+/// storage, and the ciphertext belongs in the app's backup-excluded storage.
+pub struct PersistentQuickUnlockRecord(SealedQuickUnlock);
+
+impl PersistentQuickUnlockRecord {
+    pub fn seal(passphrase: &str) -> Option<(Self, QuickUnlockCredential)> {
+        SealedQuickUnlock::seal_in_scope(passphrase, RecordScope::PersistentV1)
+            .map(|(record, credential)| (Self(record), credential))
+    }
+
+    pub fn enrollment_id(&self) -> &str {
+        self.0.enrollment_id()
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        let Self(record) = self;
+        let mut bytes =
+            Vec::with_capacity(1 + record.nonce.len() + record.tag.len() + record.ciphertext.len());
+        bytes.push(PERSISTENT_VERSION);
+        bytes.extend_from_slice(&record.nonce);
+        bytes.extend_from_slice(&record.tag);
+        bytes.extend_from_slice(&record.ciphertext);
+        bytes
+    }
+
+    /// Validate the private envelope layout and authenticate it to this enrollment.
+    pub fn unseal(
+        bytes: &[u8],
+        enrollment_id: &str,
+        credential: &QuickUnlockCredential,
+    ) -> Option<Zeroizing<String>> {
+        let (&version, body) = bytes.split_first()?;
+        if version != PERSISTENT_VERSION {
+            return None;
+        }
+        let (nonce, body) = body.split_at_checked(Nonce::default().len())?;
+        let (tag, ciphertext) = body.split_at_checked(Tag::default().len())?;
+        SealedQuickUnlock {
+            enrollment_id: enrollment_id.to_owned(),
+            scope: RecordScope::PersistentV1,
+            nonce: nonce.try_into().ok()?,
+            tag: tag.try_into().ok()?,
+            ciphertext: Zeroizing::new(ciphertext.to_vec()),
+        }
+        .unseal(credential)
     }
 }
 
@@ -140,5 +216,32 @@ mod tests {
             format!("{credential} {credential:?}"),
             "[quick-unlock credential] [quick-unlock credential]"
         );
+    }
+
+    #[test]
+    fn persistent_envelope_rejects_tampering_and_session_records() {
+        let fixture = rand::random::<u128>().to_string();
+        let (durable, credential) = PersistentQuickUnlockRecord::seal(&fixture).unwrap();
+        let id = durable.enrollment_id().to_owned();
+        let mut bytes = durable.into_bytes();
+        assert!(
+            PersistentQuickUnlockRecord::unseal(&bytes, &id, &credential)
+                .is_some_and(|passphrase| *passphrase == fixture)
+        );
+        assert!(
+            PersistentQuickUnlockRecord::unseal(&bytes, "another enrollment", &credential)
+                .is_none()
+        );
+        assert!(PersistentQuickUnlockRecord::unseal(&bytes[..1], &id, &credential).is_none());
+        bytes[0] = 2;
+        assert!(PersistentQuickUnlockRecord::unseal(&bytes, &id, &credential).is_none());
+        bytes[0] = PERSISTENT_VERSION;
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(PersistentQuickUnlockRecord::unseal(&bytes, &id, &credential).is_none());
+
+        let (session_only, credential) = SealedQuickUnlock::seal(&fixture).unwrap();
+        let id = session_only.enrollment_id().to_owned();
+        let session_bytes = PersistentQuickUnlockRecord(session_only).into_bytes();
+        assert!(PersistentQuickUnlockRecord::unseal(&session_bytes, &id, &credential).is_none());
     }
 }
