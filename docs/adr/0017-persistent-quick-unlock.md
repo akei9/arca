@@ -10,7 +10,14 @@ related: ["#344", "akei9/arca-mobile#47", "akei9/arca-mobile#63", "akei9/arca-mo
 ## Status History
 
 - 2026-12-05 - proposed for security review in [#344](https://github.com/akei9/arca/issues/344).
-- 2026-12-05 - accepted by maintainer approval of the persistent storage model.
+- 2026-12-05 21:34 UTC - `akei9` approved the proposed storage design in the
+  implementation discussion before the first durable implementation commit at
+  21:43 UTC. The approval covered the Rust-sealed passphrase record in app
+  storage excluded from backup, its device-only Face ID-protected wrapping
+  credential, and the separate Keychain enrollment and revision metadata in
+  the proposal. Human review of the implementation is tracked separately.
+  [Proposed ADR](https://github.com/akei9/arca/blob/dc4f775/docs/adr/0017-persistent-quick-unlock.md) ·
+  [Implementation PR](https://github.com/akei9/arca/pull/345)
 
 ## Context
 
@@ -33,7 +40,12 @@ successful master-passphrase unlock or the first committed password-based
 creation. Obtain fresh consent for the persistent mode. Existing session-only
 enrollment stays subject to ADR-0016. Issuing a persistent enrollment replaces
 any session-only enrollment in Rust. Session-only issuance is unavailable
-while a persistent enrollment is active for the vault.
+while a persistent enrollment is active for the vault. For an app-scoped
+vault, the iOS adapter reads the current Keychain selection for each request
+and confirms absence of a persistent enrollment for the selected document
+handle. Rust requires that confirmation to match the unlocked document, even
+after a lock and full passphrase unlock. An unreadable selection prevents
+session-only issuance for app-scoped vaults.
 
 Rust seals the passphrase with the existing reviewed AEAD and a fresh random
 wrapping credential for each enrollment. The sealed record uses a versioned

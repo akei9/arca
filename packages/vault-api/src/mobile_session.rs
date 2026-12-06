@@ -2097,7 +2097,7 @@ mod tests {
             password: SecretString::new(unique_test_secret()),
         }));
         assert_denied(session.lock());
-        assert_denied(session.issue_quick_unlock());
+        assert_denied(session.issue_quick_unlock(None));
         assert_denied(session.lock_for_quick_unlock());
         assert_denied(session.redeem_quick_unlock(
             "test-enrollment",

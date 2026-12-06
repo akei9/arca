@@ -509,7 +509,10 @@ mod tests {
     fn committed_save_rebinds_the_record_and_rejects_the_past_revision() {
         let (mut original, old_request, issued) = enrolled();
         assert_eq!(
-            original.issue_quick_unlock().unwrap_err().code,
+            original
+                .issue_quick_unlock(Some(&old_request.document.handle))
+                .unwrap_err()
+                .code,
             ErrorCode::QuickUnlockUnavailable
         );
         let clock = clock(&issued);
@@ -758,6 +761,6 @@ mod tests {
             })
             .unwrap();
         assert!(session.issue_persistent_quick_unlock().is_err());
-        assert!(session.issue_quick_unlock().is_ok());
+        assert!(session.issue_quick_unlock(None).is_ok());
     }
 }
