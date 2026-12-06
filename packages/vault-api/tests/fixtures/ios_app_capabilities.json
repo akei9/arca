@@ -11,6 +11,7 @@
     "exportKdbx",
     "readHistory",
     "deletePermanent",
-    "quickUnlock"
+    "quickUnlock",
+    "persistentQuickUnlock"
   ]
 }

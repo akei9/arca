@@ -239,7 +239,12 @@ fn desktop_app_has_the_full_initial_capability_surface() {
     let initial: Vec<_> = Capability::all()
         .iter()
         .copied()
-        .filter(|capability| *capability != Capability::QuickUnlock)
+        .filter(|capability| {
+            !matches!(
+                capability,
+                Capability::QuickUnlock | Capability::PersistentQuickUnlock
+            )
+        })
         .collect();
     assert_eq!(ClientKind::DesktopApp.capabilities(), initial);
 
@@ -268,6 +273,7 @@ fn restricted_clients_deny_privileged_capabilities() {
         Capability::ReadHistory,
         Capability::DeletePermanent,
         Capability::QuickUnlock,
+        Capability::PersistentQuickUnlock,
     ];
 
     for client_kind in restricted_clients {
@@ -432,13 +438,53 @@ fn quick_unlock_is_secret_bearing_and_reserved_for_full_mobile_apps() {
     let fixture = ClientKind::IosApp.granted_capabilities();
     assert_fixture("ios_app_capabilities.json", &fixture);
     assert_round_trip("ios_app_capabilities.json", fixture.clone());
-    assert_eq!(ClientKind::AndroidApp.capabilities(), fixture.capabilities);
+    assert_eq!(
+        ClientKind::AndroidApp.capabilities(),
+        fixture
+            .capabilities
+            .iter()
+            .copied()
+            .filter(|capability| *capability != Capability::PersistentQuickUnlock)
+            .collect::<Vec<_>>()
+    );
     assert!(Capability::QuickUnlock.carries_plaintext_secret());
     assert!(Capability::all().contains(&Capability::QuickUnlock));
 
     for operation in operations {
         assert_eq!(operation.required_capability(), Capability::QuickUnlock);
         for client in [
+            ClientKind::DesktopApp,
+            ClientKind::BrowserExtension,
+            ClientKind::IosAutofillExtension,
+            ClientKind::AndroidAutofillService,
+            ClientKind::FutureSyncServer,
+        ] {
+            assert_eq!(
+                client.require_operation(operation).unwrap_err().code,
+                ErrorCode::CapabilityDenied
+            );
+        }
+    }
+}
+
+#[test]
+fn persistent_quick_unlock_is_secret_bearing_and_ios_only() {
+    assert!(Capability::PersistentQuickUnlock.carries_plaintext_secret());
+    for operation in [
+        ApiOperation::IssuePersistentQuickUnlock,
+        ApiOperation::InspectPersistentQuickUnlock,
+        ApiOperation::PreparePersistentQuickUnlock,
+        ApiOperation::CommitPersistentQuickUnlock,
+        ApiOperation::UpdatePersistentQuickUnlock,
+        ApiOperation::RevokePersistentQuickUnlock,
+    ] {
+        assert_eq!(
+            operation.required_capability(),
+            Capability::PersistentQuickUnlock
+        );
+        assert!(ClientKind::IosApp.require_operation(operation).is_ok());
+        for client in [
+            ClientKind::AndroidApp,
             ClientKind::DesktopApp,
             ClientKind::BrowserExtension,
             ClientKind::IosAutofillExtension,

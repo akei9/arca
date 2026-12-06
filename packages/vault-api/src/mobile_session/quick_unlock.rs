@@ -1,12 +1,14 @@
 use core::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use vault_core::quick_unlock::{QuickUnlockCredential as CoreCredential, SealedQuickUnlock};
 
 use super::{
     core_vault, encrypted_vault_digest, mobile_summary, ApiError, ApiOperation, ErrorCode,
-    MobileDocument, MobileVaultSession, MobileVaultSessionState, MobileVaultSummary,
-    OpenMobileVaultRequest, UnlockedMobileVault,
+    MobileDocument, MobileDocumentHandle, MobileDocumentKind, MobileVaultSession,
+    MobileVaultSessionState, MobileVaultSummary, OpenMobileVaultRequest,
+    PersistentQuickUnlockClock, PersistentQuickUnlockTiming, UnlockedMobileVault,
 };
 
 const QUICK_UNLOCK_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -16,7 +18,7 @@ const QUICK_UNLOCK_WINDOW: Duration = Duration::from_secs(10 * 60);
 #[derive(Clone, Copy)]
 pub(super) struct QuickUnlockWindow {
     monotonic_start: Instant,
-    wall_start: SystemTime,
+    pub(super) wall_start: SystemTime,
 }
 
 impl QuickUnlockWindow {
@@ -27,7 +29,7 @@ impl QuickUnlockWindow {
         }
     }
 
-    fn expired(self) -> bool {
+    pub(super) fn expired(self) -> bool {
         self.expired_at(Instant::now(), SystemTime::now())
     }
 
@@ -43,8 +45,16 @@ impl QuickUnlockWindow {
 
 pub(super) enum Authentication {
     Creating,
-    Passphrase(QuickUnlockWindow),
+    Passphrase(QuickUnlockWindow, Option<u64>),
     QuickUnlock(QuickUnlockWindow),
+    PersistentQuickUnlock(QuickUnlockWindow, Arc<dyn PersistentQuickUnlockClock>),
+}
+
+impl Authentication {
+    pub(super) fn passphrase(timing: Option<&PersistentQuickUnlockTiming>) -> Self {
+        let elapsed_at = timing.and_then(|timing| timing.sample().ok());
+        Self::Passphrase(QuickUnlockWindow::start(), elapsed_at)
+    }
 }
 
 pub(super) struct QuickUnlockEnrollment {
@@ -58,7 +68,7 @@ pub(super) struct QuickUnlockBinding {
 }
 
 /// A secret transported by the native adapter only to and from protected storage.
-pub struct QuickUnlockCredential(CoreCredential);
+pub struct QuickUnlockCredential(pub(super) CoreCredential);
 
 impl QuickUnlockCredential {
     /// Validate the length and erase the incoming transport buffer.
@@ -93,13 +103,24 @@ pub struct IssuedQuickUnlock {
 }
 
 impl MobileVaultSession {
-    /// Issue only from a clean, committed passphrase-authenticated session.
-    pub fn issue_quick_unlock(&mut self) -> Result<IssuedQuickUnlock, ApiError> {
+    /// Issue a session-only credential after passphrase authentication.
+    /// For an app-scoped iOS vault, the adapter must supply the document handle
+    /// from a fresh check for absence of an active enrollment in Keychain.
+    pub fn issue_quick_unlock(
+        &mut self,
+        no_persistent_enrollment_for: Option<&MobileDocumentHandle>,
+    ) -> Result<IssuedQuickUnlock, ApiError> {
         self.client.authorize(ApiOperation::IssueQuickUnlock)?;
         let unlocked = self.unlocked()?;
-        let Authentication::Passphrase(window) = unlocked.authentication else {
+        let Authentication::Passphrase(window, _) = unlocked.authentication else {
             return Err(unavailable());
         };
+        if unlocked.persistent_enrollment.is_some()
+            || (unlocked.document.kind == MobileDocumentKind::IosAppScoped
+                && no_persistent_enrollment_for != Some(&unlocked.document.handle))
+        {
+            return Err(unavailable());
+        }
         if window.expired() {
             self.clear();
             return Err(unavailable());
@@ -209,6 +230,7 @@ impl MobileVaultSession {
             document: request.document.clone(),
             master_password: passphrase,
             authentication: Authentication::QuickUnlock(window),
+            persistent_enrollment: None,
             committed_digest: Some(binding.digest),
             pending_digest: None,
             meta,
@@ -243,6 +265,10 @@ impl MobileVaultSession {
     }
 
     pub(super) fn clear_expired_quick_unlock(&mut self) {
+        if self.persistent_access_expired() {
+            self.clear();
+            return;
+        }
         if self
             .quick_unlock
             .as_ref()
@@ -256,7 +282,7 @@ impl MobileVaultSession {
     }
 }
 
-fn unavailable() -> ApiError {
+pub(super) fn unavailable() -> ApiError {
     ApiError::stable(ErrorCode::QuickUnlockUnavailable)
 }
 
@@ -316,7 +342,9 @@ mod tests {
         let mut session = MobileVaultSession::new(ClientKind::IosApp).unwrap();
         session.open(snapshot()).unwrap();
         unlock(&mut session);
-        let issued = session.issue_quick_unlock().unwrap();
+        let issued = session
+            .issue_quick_unlock(Some(&document("initial").handle))
+            .unwrap();
         (session, issued)
     }
 
@@ -327,9 +355,10 @@ mod tests {
     #[test]
     fn enrollment_requires_password_and_a_committed_vault() {
         let mut session = MobileVaultSession::new(ClientKind::IosApp).unwrap();
+        let handle = document("initial").handle;
         session.open(snapshot()).unwrap();
         assert_eq!(
-            session.issue_quick_unlock().unwrap_err().code,
+            session.issue_quick_unlock(Some(&handle)).unwrap_err().code,
             ErrorCode::VaultLocked
         );
         assert!(session
@@ -337,7 +366,7 @@ mod tests {
                 password: SecretString::new(format!("{}-wrong", unique_test_secret()))
             })
             .is_err());
-        assert!(session.issue_quick_unlock().is_err());
+        assert!(session.issue_quick_unlock(Some(&handle)).is_err());
         session.lock().unwrap();
 
         session
@@ -348,7 +377,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            session.issue_quick_unlock().unwrap_err().code,
+            session.issue_quick_unlock(Some(&handle)).unwrap_err().code,
             ErrorCode::QuickUnlockUnavailable
         );
         session
@@ -356,7 +385,32 @@ mod tests {
                 committed_revision: DocumentRevision::new("created").unwrap(),
             })
             .unwrap();
-        assert!(session.issue_quick_unlock().is_ok());
+        assert!(session.issue_quick_unlock(Some(&handle)).is_ok());
+    }
+
+    #[test]
+    fn app_scoped_session_issuance_requires_a_matching_keychain_check_after_passphrase_unlock() {
+        let timing = Arc::new(PersistentQuickUnlockTiming::new(|| Some(0)));
+        let mut session =
+            MobileVaultSession::new_ios_with_persistent_quick_unlock_timing(timing).unwrap();
+        session.open(snapshot()).unwrap();
+        unlock(&mut session);
+        session.issue_persistent_quick_unlock().unwrap();
+        session.lock().unwrap();
+        session.open(snapshot()).unwrap();
+        unlock(&mut session);
+
+        let other_vault = MobileDocumentHandle::new("other-vault").unwrap();
+        for confirmation in [None, Some(&other_vault)] {
+            assert_eq!(
+                session.issue_quick_unlock(confirmation).unwrap_err().code,
+                ErrorCode::QuickUnlockUnavailable
+            );
+        }
+        assert!(session.summary().is_ok());
+
+        let checked_vault = document("initial").handle;
+        assert!(session.issue_quick_unlock(Some(&checked_vault)).is_ok());
     }
 
     #[test]
@@ -378,7 +432,10 @@ mod tests {
             .redeem_quick_unlock(&issued.enrollment_id, transport(&issued), snapshot())
             .unwrap();
         assert_eq!(
-            session.issue_quick_unlock().unwrap_err().code,
+            session
+                .issue_quick_unlock(Some(&document("initial").handle))
+                .unwrap_err()
+                .code,
             ErrorCode::QuickUnlockUnavailable
         );
         assert_eq!(
