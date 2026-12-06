@@ -109,12 +109,16 @@ clock item keyed by enrollment ID. Rust requires the adapter
 to commit that reading before authorizing access, including while a restore
 is staged or the vault is dirty. This clock item stays available during the
 coordinated save that temporarily retires the document metadata. A missing
-or unwritable item seals the session. Within a running process, use a
-suspend-aware monotonic deadline anchored to the last full passphrase
-authentication. On a cold launch, initialize that deadline from the remaining
-time in Rust's first eligibility check. Subsequent checks can shorten the
-deadline, and Face ID re-entry preserves it. This deadline also caps each
-unlocked Face ID session.
+or unwritable item seals the session. In the running process, Swift supplies
+readings from `ContinuousClock` and Rust enforces the suspend-aware deadline.
+Rust anchors it to the last full passphrase authentication or, on a cold launch,
+to the remaining time at the first eligibility check. Direct restore without an
+eligibility check initializes the deadline before using the protected credential.
+Later checks can shorten the deadline. Routine locks, Face ID re-entry, and
+replacement Rust session objects share the original process deadline. Rust
+checks the deadline while staging and before granting access to unlocked vault
+data. The process deadline stays in memory. The Keychain wall-clock floor
+remains the reference across process launches.
 
 The inactivity timer and limit on retaining unlocked contents apply to every
 unlocked session, including sessions opened with Face ID. A routine lock drops
@@ -164,3 +168,4 @@ rollback of both trusted stores.
 - [Apple Keychain access for the current biometric set](https://developer.apple.com/documentation/security/secaccesscontrolcreateflags/biometrycurrentset)
 - [Apple device-only Keychain accessibility with a passcode](https://developer.apple.com/documentation/security/ksecattraccessiblewhenpasscodesetthisdeviceonly)
 - [Apple file resource identifier lifetime](https://developer.apple.com/documentation/foundation/urlresourcekey/fileresourceidentifierkey)
+- [Swift suspend-aware ContinuousClock](https://developer.apple.com/documentation/swift/continuousclock)

@@ -8,7 +8,7 @@ use super::{
     core_vault, encrypted_vault_digest, mobile_summary, ApiError, ApiOperation, ErrorCode,
     MobileDocument, MobileDocumentHandle, MobileDocumentKind, MobileVaultSession,
     MobileVaultSessionState, MobileVaultSummary, OpenMobileVaultRequest,
-    PersistentQuickUnlockClock, UnlockedMobileVault,
+    PersistentQuickUnlockClock, PersistentQuickUnlockTiming, UnlockedMobileVault,
 };
 
 const QUICK_UNLOCK_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -45,9 +45,16 @@ impl QuickUnlockWindow {
 
 pub(super) enum Authentication {
     Creating,
-    Passphrase(QuickUnlockWindow),
+    Passphrase(QuickUnlockWindow, Option<u64>),
     QuickUnlock(QuickUnlockWindow),
     PersistentQuickUnlock(QuickUnlockWindow, Arc<dyn PersistentQuickUnlockClock>),
+}
+
+impl Authentication {
+    pub(super) fn passphrase(timing: Option<&PersistentQuickUnlockTiming>) -> Self {
+        let elapsed_at = timing.and_then(|timing| timing.sample().ok());
+        Self::Passphrase(QuickUnlockWindow::start(), elapsed_at)
+    }
 }
 
 pub(super) struct QuickUnlockEnrollment {
@@ -105,7 +112,7 @@ impl MobileVaultSession {
     ) -> Result<IssuedQuickUnlock, ApiError> {
         self.client.authorize(ApiOperation::IssueQuickUnlock)?;
         let unlocked = self.unlocked()?;
-        let Authentication::Passphrase(window) = unlocked.authentication else {
+        let Authentication::Passphrase(window, _) = unlocked.authentication else {
             return Err(unavailable());
         };
         if unlocked.persistent_enrollment.is_some()
@@ -383,7 +390,9 @@ mod tests {
 
     #[test]
     fn app_scoped_session_issuance_requires_a_matching_keychain_check_after_passphrase_unlock() {
-        let mut session = MobileVaultSession::new(ClientKind::IosApp).unwrap();
+        let timing = Arc::new(PersistentQuickUnlockTiming::new(|| Some(0)));
+        let mut session =
+            MobileVaultSession::new_ios_with_persistent_quick_unlock_timing(timing).unwrap();
         session.open(snapshot()).unwrap();
         unlock(&mut session);
         session.issue_persistent_quick_unlock().unwrap();

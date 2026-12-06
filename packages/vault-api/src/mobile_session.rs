@@ -20,6 +20,7 @@
 
 use core::fmt;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::ser::SerializeStruct;
@@ -45,6 +46,7 @@ mod quick_unlock;
 use persistent_quick_unlock::PersistentMetadata;
 pub use persistent_quick_unlock::{
     IssuedPersistentQuickUnlock, PersistentQuickUnlockClock, PersistentQuickUnlockInfo,
+    PersistentQuickUnlockTiming,
 };
 use quick_unlock::{Authentication, QuickUnlockBinding, QuickUnlockEnrollment, QuickUnlockWindow};
 pub use quick_unlock::{IssuedQuickUnlock, QuickUnlockCredential};
@@ -413,6 +415,7 @@ pub struct MobileVaultSession {
     client: MobileSessionClient,
     state: MobileVaultSessionState,
     quick_unlock: Option<QuickUnlockEnrollment>,
+    persistent_timing: Option<Arc<PersistentQuickUnlockTiming>>,
 }
 
 enum MobileVaultSessionState {
@@ -446,7 +449,17 @@ impl MobileVaultSession {
             client: MobileSessionClient::new(client_kind)?,
             state: MobileVaultSessionState::Empty,
             quick_unlock: None,
+            persistent_timing: None,
         })
+    }
+
+    /// Create an iOS session using the adapter's process-wide persistent clock.
+    pub fn new_ios_with_persistent_quick_unlock_timing(
+        timing: Arc<PersistentQuickUnlockTiming>,
+    ) -> Result<Self, ApiError> {
+        let mut session = Self::new(ClientKind::IosApp)?;
+        session.persistent_timing = Some(timing);
+        Ok(session)
     }
 
     pub fn status(&mut self) -> Result<MobileSessionStatus, ApiError> {
@@ -549,7 +562,7 @@ impl MobileVaultSession {
         self.state = MobileVaultSessionState::Unlocked(UnlockedMobileVault {
             document: locked.document,
             master_password: Zeroizing::new(request.password.into_inner()),
-            authentication: Authentication::Passphrase(QuickUnlockWindow::start()),
+            authentication: Authentication::passphrase(self.persistent_timing.as_deref()),
             persistent_enrollment: None,
             committed_digest: Some(encrypted_vault_digest(locked.encrypted_vault.as_bytes())),
             pending_digest: None,
@@ -784,6 +797,7 @@ impl MobileVaultSession {
         request: CommitMobileVaultWriteRequest,
     ) -> Result<MobileSessionStatus, ApiError> {
         self.authorize_existing_write(ApiOperation::SaveVault)?;
+        let persistent_timing = self.persistent_timing.clone();
         let unlocked = self.unlocked_mut()?;
 
         let digest = unlocked
@@ -794,7 +808,7 @@ impl MobileVaultSession {
         unlocked.document.revision = request.committed_revision;
         unlocked.committed_digest = Some(digest);
         if matches!(unlocked.authentication, Authentication::Creating) {
-            unlocked.authentication = Authentication::Passphrase(QuickUnlockWindow::start());
+            unlocked.authentication = Authentication::passphrase(persistent_timing.as_deref());
         }
         unlocked.dirty = false;
 
@@ -2084,6 +2098,7 @@ mod tests {
             client: denied_client,
             state: MobileVaultSessionState::Empty,
             quick_unlock: None,
+            persistent_timing: None,
         };
 
         assert_denied(session.status());
