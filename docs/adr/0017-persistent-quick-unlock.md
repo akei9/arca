@@ -31,7 +31,9 @@ to accept a durable encrypted copy of the passphrase under the controls below.
 Add an opt-in mode for one selected vault in the full iOS app. Enroll after a
 successful master-passphrase unlock or the first committed password-based
 creation. Obtain fresh consent for the persistent mode. Existing session-only
-enrollment stays subject to ADR-0016.
+enrollment stays subject to ADR-0016. Issuing a persistent enrollment replaces
+any session-only enrollment in Rust. Session-only issuance is unavailable
+while a persistent enrollment is active for the vault.
 
 Rust seals the passphrase with the existing reviewed AEAD and a fresh random
 wrapping credential for each enrollment. The sealed record uses a versioned
@@ -69,7 +71,9 @@ and reauthentication policy before unsealing and zeroizes secret buffers.
   requires the master passphrase. An explicit selection of another vault
   retires the previous enrollment before installing the new registration.
   Removing the saved document grant also retires the enrollment.
-- Arm enrollment by committing the current metadata last. Before a coordinated
+- Before arming enrollment, initialize its device-only Keychain clock item
+  under the enrollment ID using `IssuedPersistentQuickUnlock.clock_floor_milliseconds`.
+  Arm enrollment by committing the current metadata last. Before a coordinated
   vault replacement, invalidate the old committed metadata. Commit the new
   revision and enrollment metadata only after the encrypted write succeeds.
   An interrupted update or mismatched revision requires the passphrase. When a
@@ -94,7 +98,11 @@ to commit that reading before authorizing access, including while a restore
 is staged or the vault is dirty. This clock item stays available during the
 coordinated save that temporarily retires the document metadata. A missing
 or unwritable item seals the session. Within a running process, use a
-suspend-aware monotonic clock as an additional bound.
+suspend-aware monotonic deadline anchored to the last full passphrase
+authentication. On a cold launch, initialize that deadline from the remaining
+time in Rust's first eligibility check. Subsequent checks can shorten the
+deadline, and Face ID re-entry preserves it. This deadline also caps each
+unlocked Face ID session.
 
 The inactivity timer and limit on retaining unlocked contents apply to every
 unlocked session, including sessions opened with Face ID. A routine lock drops

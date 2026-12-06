@@ -95,13 +95,17 @@ pub struct IssuedQuickUnlock {
 }
 
 impl MobileVaultSession {
-    /// Issue only from a clean, committed passphrase-authenticated session.
+    /// Issue only from a clean, committed passphrase-authenticated session
+    /// without an active persistent enrollment.
     pub fn issue_quick_unlock(&mut self) -> Result<IssuedQuickUnlock, ApiError> {
         self.client.authorize(ApiOperation::IssueQuickUnlock)?;
         let unlocked = self.unlocked()?;
         let Authentication::Passphrase(window) = unlocked.authentication else {
             return Err(unavailable());
         };
+        if unlocked.persistent_enrollment.is_some() {
+            return Err(unavailable());
+        }
         if window.expired() {
             self.clear();
             return Err(unavailable());
