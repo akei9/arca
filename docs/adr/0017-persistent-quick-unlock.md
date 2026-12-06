@@ -116,9 +116,11 @@ to the remaining time at the first eligibility check. Direct restore without an
 eligibility check initializes the deadline before using the protected credential.
 Later checks can shorten the deadline. Routine locks, Face ID re-entry, and
 replacement Rust session objects share the original process deadline. Rust
-checks the deadline while staging and before granting access to unlocked vault
-data. If either deadline expires, including during a slow or failed Keychain
-write, Rust denies access and tells the adapter to retire the enrollment. The
+checks the deadline during eligibility inspection, while staging, and before
+granting access to unlocked vault data. Inspection validates the selected
+enrollment ID and document handle before it can request retirement. If either
+deadline expires, including during a slow or failed Keychain write, Rust denies
+access and tells the adapter to retire the enrollment. The
 adapter removes both the clock item and the sealed record. Losing either one
 requires the passphrase on subsequent launches. The app preserves the user's
 consent so it can issue a fresh enrollment after passphrase authentication.
