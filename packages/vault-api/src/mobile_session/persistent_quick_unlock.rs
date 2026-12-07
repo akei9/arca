@@ -16,7 +16,7 @@ use super::{
 const METADATA_VERSION: u8 = 1;
 const FULL_AUTHENTICATION_MILLIS: i64 = 30 * 24 * 60 * 60 * 1_000;
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) enum PersistentTimeError {
     Expired,
     Unavailable,
@@ -89,19 +89,38 @@ impl PersistentMetadata {
         timing: &PersistentQuickUnlockTiming,
         now: impl FnMut() -> Result<i64, ApiError>,
     ) -> Result<i64, ApiError> {
-        self.retire_on_expiry(clock, || self.checkpoint_time(clock, timing, now))
+        self.retire_on_expiry(clock, self.checkpoint_time(clock, timing, now))
+            .map_err(Into::into)
     }
 
     fn retire_on_expiry<T>(
         &self,
         clock: &dyn PersistentQuickUnlockClock,
-        check: impl FnOnce() -> Result<T, PersistentTimeError>,
-    ) -> Result<T, ApiError> {
-        let result = check();
+        result: Result<T, PersistentTimeError>,
+    ) -> Result<T, PersistentTimeError> {
         if matches!(result, Err(PersistentTimeError::Expired)) {
             clock.invalidate_enrollment(&self.enrollment_id);
         }
-        result.map_err(Into::into)
+        result
+    }
+
+    fn check_time(
+        &self,
+        timing: &PersistentQuickUnlockTiming,
+        wall_floor: i64,
+        now: impl FnOnce() -> Result<i64, ApiError>,
+    ) -> Result<(i64, u64), PersistentTimeError> {
+        let elapsed_at = timing.sample();
+        let observed_at = now().map_err(|_| PersistentTimeError::Unavailable);
+        let wall_remaining = observed_at.and_then(|now| {
+            let remaining = self.remaining_at(now)?;
+            if now < wall_floor {
+                return Err(PersistentTimeError::Unavailable);
+            }
+            Ok(remaining)
+        });
+        let remaining = timing.limit(&self.enrollment_id, elapsed_at, wall_remaining)?;
+        Ok((observed_at?, remaining))
     }
 
     fn checkpoint_time(
@@ -110,25 +129,12 @@ impl PersistentMetadata {
         timing: &PersistentQuickUnlockTiming,
         mut now: impl FnMut() -> Result<i64, ApiError>,
     ) -> Result<i64, PersistentTimeError> {
-        let elapsed_at = timing.sample()?;
-        let observed_at = now().map_err(|_| PersistentTimeError::Unavailable)?;
-        let remaining = self.remaining_at(observed_at)?;
-        timing.limit(&self.enrollment_id, elapsed_at, remaining)?;
+        let (observed_at, _) = self.check_time(timing, self.last_seen_at, &mut now)?;
         let recorded = clock.record_observation(&self.enrollment_id, observed_at);
 
         // Check expiry after the Keychain call even if it failed. Only the
         // first wall reading can authorize access, and only if it was durable.
-        timing.limit(&self.enrollment_id, elapsed_at, remaining)?;
-        let elapsed_at = timing.sample()?;
-        let checked_at = now().map_err(|_| PersistentTimeError::Unavailable)?;
-        if checked_at < observed_at {
-            return Err(PersistentTimeError::Unavailable);
-        }
-        timing.limit(
-            &self.enrollment_id,
-            elapsed_at,
-            self.remaining_at(checked_at)?,
-        )?;
+        self.check_time(timing, observed_at, now)?;
         recorded
             .then_some(observed_at)
             .ok_or(PersistentTimeError::Unavailable)
@@ -178,18 +184,40 @@ impl PersistentQuickUnlockTiming {
     fn limit(
         &self,
         enrollment_id: &str,
-        sampled_at: u64,
-        remaining: u64,
+        sampled_at: Result<u64, PersistentTimeError>,
+        remaining: Result<u64, PersistentTimeError>,
     ) -> Result<u64, PersistentTimeError> {
-        let candidate = sampled_at
-            .checked_add(remaining)
-            .ok_or(PersistentTimeError::Unavailable)?;
+        if matches!(remaining, Err(PersistentTimeError::Expired)) {
+            // Remember a confirmed wall-clock expiry even if native retirement fails.
+            if let Ok(mut state) = self.state.lock() {
+                let last_sample = state.last_sample;
+                let deadline = state
+                    .deadlines
+                    .entry(enrollment_id.to_owned())
+                    .or_insert(last_sample);
+                *deadline = (*deadline).min(last_sample);
+            }
+            return Err(PersistentTimeError::Expired);
+        }
         let mut state = self
             .state
             .lock()
             .map_err(|_| PersistentTimeError::Unavailable)?;
-        let now = self.sample_locked(&mut state)?;
-        let deadline = match state.deadlines.get_mut(enrollment_id) {
+        let now = self.sample_locked(&mut state);
+        let last_sample = state.last_sample;
+        let existing = state.deadlines.get_mut(enrollment_id);
+        // A failed clock check must not hide a deadline already known to have elapsed.
+        if existing
+            .as_deref()
+            .is_some_and(|deadline| last_sample >= *deadline)
+        {
+            return Err(PersistentTimeError::Expired);
+        }
+        let now = now?;
+        let candidate = sampled_at?
+            .checked_add(remaining?)
+            .ok_or(PersistentTimeError::Unavailable)?;
+        let deadline = match existing {
             Some(deadline) => {
                 *deadline = (*deadline).min(candidate);
                 *deadline
@@ -286,13 +314,13 @@ impl MobileVaultSession {
         }
         timing.limit(
             &enrollment_id,
-            passphrase_elapsed_at,
-            FULL_AUTHENTICATION_MILLIS as u64,
+            Ok(passphrase_elapsed_at),
+            Ok(FULL_AUTHENTICATION_MILLIS as u64),
         )?;
         timing.limit(
             &enrollment_id,
-            elapsed_at,
-            metadata.remaining_at(metadata.last_seen_at)?,
+            Ok(elapsed_at),
+            metadata.remaining_at(metadata.last_seen_at),
         )?;
         let encoded = metadata.encode()?;
         let clock_floor_milliseconds = metadata.last_seen_at;
@@ -342,15 +370,10 @@ impl MobileVaultSession {
         if metadata.enrollment_id != enrollment_id || &metadata.document.handle != document_handle {
             return Err(unavailable());
         }
-        let remaining_milliseconds = metadata.retire_on_expiry(clock, || {
-            let elapsed_at = timing.sample()?;
-            let now = now().map_err(|_| PersistentTimeError::Unavailable)?;
-            timing.limit(
-                &metadata.enrollment_id,
-                elapsed_at,
-                metadata.remaining_at(now)?,
-            )
-        })?;
+        let (_, remaining_milliseconds) = metadata.retire_on_expiry(
+            clock,
+            metadata.check_time(timing, metadata.last_seen_at, now),
+        )?;
         Ok(PersistentQuickUnlockInfo {
             enrollment_id: metadata.enrollment_id,
             document_handle: metadata.document.handle,
@@ -445,7 +468,18 @@ impl MobileVaultSession {
 
     /// Return the metadata for the latest committed digest after a coordinated save.
     /// Native code retires the previous Keychain metadata before replacing the file.
-    pub fn update_persistent_quick_unlock(&mut self) -> Result<Option<Vec<u8>>, ApiError> {
+    pub fn update_persistent_quick_unlock(
+        &mut self,
+        clock: &dyn PersistentQuickUnlockClock,
+    ) -> Result<Option<Vec<u8>>, ApiError> {
+        self.update_persistent_quick_unlock_at(clock, now_millis)
+    }
+
+    fn update_persistent_quick_unlock_at(
+        &mut self,
+        clock: &dyn PersistentQuickUnlockClock,
+        now: impl FnOnce() -> Result<i64, ApiError>,
+    ) -> Result<Option<Vec<u8>>, ApiError> {
         self.client
             .authorize(ApiOperation::UpdatePersistentQuickUnlock)?;
         let timing = self.persistent_timing.clone();
@@ -459,14 +493,18 @@ impl MobileVaultSession {
             .ok_or_else(unavailable)?;
         if matches!(unlocked.authentication, Authentication::Passphrase(..)) {
             let timing = timing.ok_or_else(unavailable)?;
-            let elapsed_at = timing.sample()?;
-            let now = now_millis()?;
-            timing.limit(
-                &metadata.enrollment_id,
-                elapsed_at,
-                metadata.remaining_at(now)?,
-            )?;
-            metadata.last_seen_at = now;
+            match metadata.retire_on_expiry(
+                clock,
+                metadata.check_time(&timing, metadata.last_seen_at, now),
+            ) {
+                Ok((observed_at, _)) => metadata.last_seen_at = observed_at,
+                Err(error) => {
+                    if matches!(error, PersistentTimeError::Expired) {
+                        unlocked.persistent_enrollment = None;
+                    }
+                    return Err(error.into());
+                }
+            }
         }
         metadata.document.revision = unlocked.document.revision.clone();
         metadata.vault_digest = digest;
@@ -839,6 +877,7 @@ mod tests {
             ErrorCode::QuickUnlockUnavailable
         );
         assert_eq!(*clock.persisted_floor.lock().unwrap(), 0);
+        assert!(inspect(&session, &issued.metadata, &issued, &clock).is_err());
 
         let mut relaunched = new_session();
         assert!(relaunched
@@ -853,6 +892,86 @@ mod tests {
         assert_eq!(
             relaunched.status().unwrap().phase,
             MobileSessionPhase::Empty
+        );
+    }
+
+    #[test]
+    fn inspection_retires_an_elapsed_enrollment_even_when_wall_time_rolls_back() {
+        let (_, request, issued) = enrolled();
+        let clock = clock(&issued);
+        let elapsed = Arc::new(AtomicU64::new(0));
+        let timing = Arc::new(PersistentQuickUnlockTiming::new({
+            let elapsed = elapsed.clone();
+            move || Some(elapsed.load(Ordering::Relaxed))
+        }));
+        let session =
+            MobileVaultSession::new_ios_with_persistent_quick_unlock_timing(timing).unwrap();
+        let info = inspect(&session, &issued.metadata, &issued, &clock).unwrap();
+        let inspect_rollback = || {
+            session.inspect_persistent_quick_unlock_at(
+                &issued.metadata,
+                &issued.enrollment_id,
+                &request.document.handle,
+                clock.as_ref(),
+                || Ok(issued.clock_floor_milliseconds - 1),
+            )
+        };
+
+        assert!(inspect_rollback().is_err());
+        assert_eq!(
+            *clock.persisted_floor.lock().unwrap(),
+            issued.clock_floor_milliseconds
+        );
+        elapsed.store(info.remaining_milliseconds, Ordering::Relaxed);
+        assert!(inspect_rollback().is_err());
+        assert_eq!(*clock.persisted_floor.lock().unwrap(), 0);
+
+        let mut relaunched = new_session();
+        assert!(relaunched
+            .prepare_persistent_quick_unlock(
+                &issued.metadata,
+                &issued.sealed_record,
+                transport(&issued),
+                request,
+                clock,
+            )
+            .is_err());
+        assert_eq!(
+            relaunched.status().unwrap().phase,
+            MobileSessionPhase::Empty
+        );
+    }
+
+    #[test]
+    fn metadata_update_retires_expired_enrollment_and_keeps_passphrase_access() {
+        let (mut session, request, issued) = enrolled();
+        let clock = clock(&issued);
+        session
+            .prepare_save(PrepareMobileVaultSaveRequest {
+                observed_revision: request.document.revision,
+            })
+            .unwrap();
+        session
+            .commit_write(CommitMobileVaultWriteRequest {
+                committed_revision: document("saved").revision,
+            })
+            .unwrap();
+        let deadline = PersistentMetadata::decode(&issued.metadata)
+            .unwrap()
+            .passphrase_at
+            + FULL_AUTHENTICATION_MILLIS;
+
+        let error = session
+            .update_persistent_quick_unlock_at(clock.as_ref(), || Ok(deadline))
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::QuickUnlockUnavailable);
+        assert_eq!(*clock.persisted_floor.lock().unwrap(), 0);
+        assert!(session.summary().is_ok());
+        assert_eq!(
+            session
+                .update_persistent_quick_unlock(clock.as_ref())
+                .unwrap(),
+            None
         );
     }
 
@@ -872,13 +991,18 @@ mod tests {
                 observed_revision: old_request.document.revision.clone(),
             })
             .unwrap();
-        assert!(original.update_persistent_quick_unlock().is_err());
+        assert!(original
+            .update_persistent_quick_unlock(clock.as_ref())
+            .is_err());
         original
             .commit_write(CommitMobileVaultWriteRequest {
                 committed_revision: document("saved").revision,
             })
             .unwrap();
-        let metadata = original.update_persistent_quick_unlock().unwrap().unwrap();
+        let metadata = original
+            .update_persistent_quick_unlock(clock.as_ref())
+            .unwrap()
+            .unwrap();
         let mut fresh = new_session();
         assert!(fresh
             .prepare_persistent_quick_unlock(
@@ -1102,7 +1226,9 @@ mod tests {
                 tags: Vec::new(),
             })
             .unwrap();
-        assert!(session.update_persistent_quick_unlock().is_err());
+        assert!(session
+            .update_persistent_quick_unlock(clock.as_ref())
+            .is_err());
         let observed_at = PersistentMetadata::decode(&metadata).unwrap().last_seen_at + 60_000;
         assert!(!session.persistent_access_expired_at(|| Ok(observed_at)));
         drop(session);
