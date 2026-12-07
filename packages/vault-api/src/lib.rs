@@ -9,7 +9,7 @@
 //! | --- | --- |
 //! | `DesktopApp` | all initial capabilities |
 //! | `BrowserExtension` | `Unlock`, `ReadMeta`, `CopySecret` |
-//! | `IosApp` | all initial capabilities except `ExportPlaintext`, plus `QuickUnlock` |
+//! | `IosApp` | all initial capabilities except `ExportPlaintext`, plus `QuickUnlock` and `PersistentQuickUnlock` |
 //! | `AndroidApp` | all initial capabilities except `ExportPlaintext`, plus `QuickUnlock` |
 //! | `IosAutofillExtension` | `Unlock`, `ReadMeta`, `CopySecret` |
 //! | `AndroidAutofillService` | `Unlock`, `ReadMeta`, `CopySecret` |
@@ -362,6 +362,7 @@ const ALL_CAPABILITIES: &[Capability] = &[
     Capability::ReadHistory,
     Capability::DeletePermanent,
     Capability::QuickUnlock,
+    Capability::PersistentQuickUnlock,
 ];
 
 const BROWSER_EXTENSION_CAPABILITIES: &[Capability] = &[
@@ -382,6 +383,21 @@ const MOBILE_APP_CAPABILITIES: &[Capability] = &[
     Capability::ReadHistory,
     Capability::DeletePermanent,
     Capability::QuickUnlock,
+];
+
+const IOS_APP_CAPABILITIES: &[Capability] = &[
+    Capability::Unlock,
+    Capability::ReadMeta,
+    Capability::RevealSecret,
+    Capability::CopySecret,
+    Capability::MutateEntry,
+    Capability::CreateVault,
+    Capability::ChangeKdf,
+    Capability::ExportKdbx,
+    Capability::ReadHistory,
+    Capability::DeletePermanent,
+    Capability::QuickUnlock,
+    Capability::PersistentQuickUnlock,
 ];
 
 const AUTOFILL_CAPABILITIES: &[Capability] = &[
@@ -410,7 +426,8 @@ impl ClientKind {
         match self {
             Self::DesktopApp => DESKTOP_CAPABILITIES,
             Self::BrowserExtension => BROWSER_EXTENSION_CAPABILITIES,
-            Self::IosApp | Self::AndroidApp => MOBILE_APP_CAPABILITIES,
+            Self::IosApp => IOS_APP_CAPABILITIES,
+            Self::AndroidApp => MOBILE_APP_CAPABILITIES,
             Self::IosAutofillExtension | Self::AndroidAutofillService => AUTOFILL_CAPABILITIES,
             Self::FutureSyncServer => FUTURE_SYNC_SERVER_CAPABILITIES,
         }
@@ -494,6 +511,12 @@ pub enum ApiOperation {
     LockForQuickUnlock,
     RedeemQuickUnlock,
     RevokeQuickUnlock,
+    IssuePersistentQuickUnlock,
+    InspectPersistentQuickUnlock,
+    PreparePersistentQuickUnlock,
+    CommitPersistentQuickUnlock,
+    UpdatePersistentQuickUnlock,
+    RevokePersistentQuickUnlock,
 }
 
 impl ApiOperation {
@@ -523,6 +546,12 @@ impl ApiOperation {
             | Self::LockForQuickUnlock
             | Self::RedeemQuickUnlock
             | Self::RevokeQuickUnlock => Capability::QuickUnlock,
+            Self::IssuePersistentQuickUnlock
+            | Self::InspectPersistentQuickUnlock
+            | Self::PreparePersistentQuickUnlock
+            | Self::CommitPersistentQuickUnlock
+            | Self::UpdatePersistentQuickUnlock
+            | Self::RevokePersistentQuickUnlock => Capability::PersistentQuickUnlock,
         }
     }
 }
@@ -542,6 +571,7 @@ pub enum Capability {
     ReadHistory,
     DeletePermanent,
     QuickUnlock,
+    PersistentQuickUnlock,
 }
 
 impl Capability {
@@ -557,6 +587,7 @@ impl Capability {
             self,
             Self::Unlock
                 | Self::QuickUnlock
+                | Self::PersistentQuickUnlock
                 | Self::RevealSecret
                 | Self::CopySecret
                 | Self::MutateEntry
@@ -581,6 +612,7 @@ impl Capability {
             Self::ReadHistory => "readHistory",
             Self::DeletePermanent => "deletePermanent",
             Self::QuickUnlock => "quickUnlock",
+            Self::PersistentQuickUnlock => "persistentQuickUnlock",
         }
     }
 }
