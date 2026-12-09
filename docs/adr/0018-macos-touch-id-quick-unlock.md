@@ -39,12 +39,15 @@ behind it. The webview can request enrollment, revocation, or unlock and receive
 only status from the biometric flow.
 
 Introduce `ClientKind::MacosDesktopApp` (`macosDesktopApp`) with the `DesktopApp`
-grants plus `QuickUnlock`. Continue to use `DesktopApp` for passphrase-only desktop
-sessions. Reserve `PersistentQuickUnlock` for clients already authorized for it.
+grants plus `QuickUnlock`. Rust selects `MacosDesktopApp` only after the runtime
+signature and entitlement gate passes on macOS. Rust selects `DesktopApp` on
+other platforms and whenever the gate fails, including in unsigned builds. Profile
+selection uses native runtime evidence alone. Reserve `PersistentQuickUnlock` for
+clients already authorized for it.
 Enforce issuance, routine lock for quick unlock, redemption, and revocation as
-Rust capability checks under [Constitution C5](../CONSTITUTION.md). The webview
-has no way to choose the profile. For the contract change under
-[Constitution C9](../CONSTITUTION.md), increment `CLIENT_PROTOCOL_VERSION`, update
+Rust capability checks under [Constitution C5](../CONSTITUTION.md). For the
+contract change under [Constitution C9](../CONSTITUTION.md), increment
+`CLIENT_PROTOCOL_VERSION`, update
 `packages/vault-api/tests/fixtures/client_capabilities.json`, update the capability
 table in `packages/vault-api/src/lib.rs`, and regenerate affected contract fixtures.
 Cover denial for profiles without each grant and migration or refusal for clients
@@ -56,21 +59,25 @@ Desktop inactivity currently depends on a `setTimeout` in `App.svelte`. Rust rec
 `last_active` without enforcing it, and `update_settings` does not validate
 `auto_lock_timeout_minutes`. Move enforcement into the Rust session. Validate the
 timeout on settings load and update, including the supported numeric range and
-the explicit **never** setting. Use native input activity, a Rust-owned timer, and
-checks before serving vault commands to enforce inactivity. Enforce the separate
-quick-unlock deadline with the Rust timer and on access and wake. The UI can request
-locking and display session status. Rust decides whether the result retains
-quick-unlock eligibility or requires full reauthentication.
+the explicit **never** setting. On macOS, refresh inactivity only for native
+user input delivered to Arca's own windows through an app-local `NSEvent` monitor.
+Use no global monitor and request no Input Monitoring permission. IPC calls,
+including webview polling and scripted activity, leave the inactivity timestamp
+unchanged. Enforce inactivity with a Rust-owned timer and checks before serving
+vault commands. Use the same enforcement points and wake to check the separate
+quick-unlock deadline. The UI can request locking and display session status.
+Rust decides whether the result retains quick-unlock eligibility or requires full
+reauthentication.
 
 Observe `NSWorkspace.willSleepNotification`, `screensDidSleepNotification`, and
 `sessionDidResignActiveNotification` in the native adapter. Observe the distributed
 `com.apple.screenIsLocked` notification for Lock Screen with the display still on.
 Treat that undocumented notification as an additional lock signal and qualify it on
-supported macOS versions. Fully lock if the native adapter cannot establish that
-the login session is active and unlocked. Disable Touch ID on systems where the
-required lifecycle signals cannot be verified. Restoring an active session can
-make the unlock control available again. A wake or resume event cannot unlock the
-vault or complete a pending authentication.
+supported macOS versions. Fully lock an enrolled vault if the native adapter
+cannot establish that the login session is active and unlocked. Disable Touch ID
+on systems where the required lifecycle signals cannot be verified. Restoring an
+active session can make the unlock control available again. A wake or resume
+event cannot unlock the vault or complete a pending authentication.
 
 ### Suspend-aware deadline clock
 
@@ -81,7 +88,8 @@ for the desktop deadline. Keep wall time as a secondary bound. Retire enrollment
 if either deadline expires, a clock read fails, or a sample moves backwards. Compare
 wall samples with the greatest value observed during this enrollment so a rollback
 after a partial advance can fail closed. Wall time can only shorten the window.
-Exercise both clocks in tests and verify elapsed sleep on a Mac.
+Even a small backward correction after wake retires enrollment. Exercise both
+clocks in tests and verify elapsed sleep on a Mac.
 
 ### Keychain signing and provisioning
 
@@ -100,6 +108,20 @@ app-specific entitlement on the signed process and require the OS to accept acce
 to that group. Unsigned, ad-hoc, development-signed, and development builds always
 report Touch ID unavailable. A release build setting alone grants no access.
 Missing, invalid, or mismatched signing or provisioning also yields unavailable.
+
+### Trusted webview and Content Security Policy
+
+The prompt flow trusts the app's bundled webview to request Touch ID in response
+to a user action. Rust receives the request through IPC and cannot distinguish a
+click from a scripted invocation. Explicit prompting is a UI policy. The Keychain
+item's access control enforces biometric authorization.
+
+The desktop Tauri configuration currently sets `security.csp` to `null`.
+Require a restrictive CSP in the packaged app before enabling Touch ID. Allow
+only the app resources and IPC destinations required by the release build and
+keep development exceptions in development configuration. Verify the policy in
+a packaged build. This prerequisite is tracked in
+[#362](https://github.com/akei9/arca/issues/362).
 
 ### Committed vault identity and digest
 
@@ -141,17 +163,20 @@ and write behavior remain as defined by the canonical vault contract.
 
 Keep the sealed passphrase record and enrollment binding in Rust memory. Store
 the opaque wrapping credential under its enrollment ID in the app's approved
-Keychain group. Use `kSecUseDataProtectionKeychain = true` for all item operations
-and `kSecAttrSynchronizable = false`. Create the item's access control with
-`kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly` and `biometryCurrentSet` alone.
+Keychain group. Use `kSecUseDataProtectionKeychain = true` and set
+`kSecAttrAccessGroup` explicitly on every add, query, and delete, including
+eligibility checks and stale-item cleanup. Store with `kSecAttrSynchronizable = false`.
+Create the item's access control with `kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly`
+and `biometryCurrentSet` alone.
 Device passcode and Apple Watch must be ineligible to release the item. Activate
 enrollment only after protected storage succeeds. If the required protection is
 unavailable, offer the passphrase flow.
 
 Check eligibility with attributes-only Keychain queries and
-`LAContext.interactionNotAllowed = true`. Only an explicit user action can start
-a Touch ID prompt. Launch, window focus, and wake may refresh availability without
-prompting. Use a fixed localized reason such as “Unlock Arca with Touch ID”. Keep
+`LAContext.interactionNotAllowed = true`. The UI requests a Touch ID prompt only
+after an explicit user action. Launch, window focus, and wake may refresh
+availability without prompting. Use a fixed localized verb phrase such as
+“unlock your vault”. macOS supplies the app name and the surrounding text. Keep
 the reason independent of vault names, paths, and other file-controlled data.
 
 For each attempt, create a fresh `LAContext` with
@@ -173,6 +198,12 @@ cleanup failures without retaining usable enrollment.
 
 ## Vault Binding and Lifecycle
 
+A desktop document registration is a Rust-owned, in-memory identifier for the
+selected vault and its canonical filesystem path. A normal Arca save preserves the
+registration and advances the committed file identity and digest. Selecting a
+different vault, forgetting the selected vault, or exiting Arca discards the
+registration. The webview supplies no registration identifier for redemption.
+
 - Bind enrollment to the selected document registration, canonical path,
   file identity and digest of committed encrypted bytes. After the native prompt,
   redeem against a fresh snapshot and verify its digest against the same bytes
@@ -182,10 +213,13 @@ cleanup failures without retaining usable enrollment.
 - Advance the binding only from a verified Arca save. Failed or ambiguous commits,
   passphrase or KDF changes, and pending writes at lock retire enrollment.
 - Inactivity and ordinary **Lock Vault** clear unlocked data and may retain
-  eligible re-entry. System sleep, screen sleep, Lock Screen, and session switch-out
-  immediately clear unlocked data and cancel pending redemption. The app can offer
-  fresh Touch ID after the same login session is active and unlocked, within the
-  original deadline.
+  eligible re-entry. For a vault with active Touch ID enrollment, system sleep,
+  screen sleep, Lock Screen, and session switch-out trigger immediate routine lock
+  and cancel pending redemption. Arca can offer fresh Touch ID after the same login
+  session is active and unlocked, within the original deadline. A passphrase-only
+  vault continues to lock only under its normal policy. If it has an inactivity
+  timeout, enforce any elapsed expiry on wake. With inactivity set to **never**,
+  these events leave a passphrase-only vault open.
 - **Require Master Passphrase**, disabling Touch ID, switching vaults, removing
   the selected vault, expiry, logout, and detected enrollment invalidation retire
   the credential. A new opt-in requires current passphrase authentication. Offer
@@ -219,15 +253,22 @@ cleanup failures without retaining usable enrollment.
 - Automate password-first enrollment, capability denial, protocol incompatibility,
   fail-closed storage and write errors, routine versus full lock, cross-vault and
   replacement rejection, and races between unlock and revocation or vault switching.
+- Verify that native input to Arca's windows refreshes inactivity. Confirm that IPC
+  polling, scripted webview activity, and input to other apps leave the timeout intact.
 - Test native sleep, screen sleep, Lock Screen, and session switch-out hooks with an
-  unlocked vault and an in-flight prompt. Verify they work with the webview inactive
-  and that resume cannot publish the cancelled unlock.
-- Test the suspend-aware deadline through sleep, clock rollback and read failures.
+  enrolled unlocked vault and an in-flight prompt. Verify they work with the webview
+  inactive and that resume cannot publish the cancelled unlock. Verify that
+  passphrase-only vaults still follow their configured inactivity policy.
+- Test the suspend-aware deadline through sleep, small post-wake wall-clock
+  rollbacks, and read failures.
   Verify that expiry locks a Touch ID-opened vault with auto-lock set to **never**
   and leaves a passphrase-opened vault subject to the normal lock policy.
 - Verify signature and entitlement gating on the release-signed artifact and denial
   for unsigned, ad-hoc, developer-signed, development, and wrongly provisioned
-  builds. Check that the passphrase flow works when the gate denies access.
+  builds. Verify that Rust selects `MacosDesktopApp` only when the gate passes and
+  uses `DesktopApp` elsewhere, with passphrase unlock available.
+- In a packaged build, verify the CSP blocks unapproved resources and that the
+  bundled UI can still make its required IPC calls.
 - Verify exact-byte digest and file identity advancement after ordinary Arca
   saves. Test external edit and replacement conflicts, write and sync failures,
   and ambiguous post-rename identity. A failed binding must never arm enrollment.
@@ -245,7 +286,9 @@ cleanup failures without retaining usable enrollment.
 - [Rust `Instant` clock on Darwin](https://doc.rust-lang.org/stable/std/time/struct.Instant.html#underlying-system-calls)
 - [Apple `mach_continuous_time`](https://developer.apple.com/documentation/driverkit/mach_continuous_time)
 - [Apple `NSWorkspace` notifications](https://developer.apple.com/documentation/appkit/nsworkspace#Responding-to-Environment-Notifications)
+- [Apple app-local `NSEvent` monitor](https://developer.apple.com/documentation/appkit/nsevent/addlocalmonitorforevents%28matching%3Ahandler%3A%29)
 - [Apple Keychain access with Face ID or Touch ID](https://developer.apple.com/documentation/localauthentication/accessing-keychain-items-with-face-id-or-touch-id)
+- [Apple authentication prompt reason](https://developer.apple.com/documentation/localauthentication/lacontext/localizedreason)
 - [Apple access control for the current biometric set](https://developer.apple.com/documentation/security/secaccesscontrolcreateflags/biometrycurrentset)
 - [Apple TN3137 on macOS Keychains](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains)
 - [Apple distribution signing and embedded provisioning profiles](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac#Embed-distribution-provisioning-profiles)
