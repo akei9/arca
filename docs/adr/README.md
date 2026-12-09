@@ -28,4 +28,4 @@ new ADR instead of editing the accepted record in place.
 | [0015](0015-mobile-mvp-and-store-release.md) | accepted | Mobile MVP scope and store release checklist |
 | [0016](0016-local-quick-unlock-credential.md) | accepted | Local quick-unlock credential |
 | [0017](0017-persistent-quick-unlock.md) | accepted | Persistent quick unlock for iOS |
-| [0018](0018-macos-touch-id-quick-unlock.md) | proposed | Touch ID quick unlock for macOS |
+| [0018](0018-macos-touch-id-quick-unlock.md) | accepted | Touch ID quick unlock for macOS |

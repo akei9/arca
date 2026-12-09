@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-09
 decision-makers: ["akei9"]
 related: ["#337", "#269"]
@@ -10,6 +10,7 @@ related: ["#337", "#269"]
 ## Status History
 
 - 2026-12-09 - proposed for maintainer review in [#337](https://github.com/akei9/arca/issues/337).
+- 2026-12-09 - accepted by maintainer approval of the [reviewed ADR](https://github.com/akei9/arca/blob/8f6401c28202f0f155f57ba5b9df4790ee367532/docs/adr/0018-macos-touch-id-quick-unlock.md) for [#359](https://github.com/akei9/arca/pull/359).
 
 ## Context
 
@@ -144,7 +145,7 @@ If the commit or its binding is uncertain, retire enrollment and distinguish tha
 result from a failed write before rename. Preserve an already committed save even
 when its Touch ID binding cannot be advanced.
 
-## Proposed Decision
+## Decision
 
 Offer Touch ID as a per-vault opt-in after a successful master-passphrase unlock.
 Enroll one vault at a time in the running, signed macOS app. The enrollment expires
