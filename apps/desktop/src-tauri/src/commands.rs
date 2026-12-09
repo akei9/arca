@@ -1067,7 +1067,7 @@ mod tests {
     #[test]
     fn update_settings_persistence_failure_leaves_session_and_settings_unchanged() {
         let state = AppState::default();
-        let password = test_credential("vault");
+        let password = test_vault_passphrase();
         let entry = create_entry_with_revisions(3);
         let entry_id = entry.id.clone();
         let root = unique_temp_dir();
@@ -1084,12 +1084,7 @@ mod tests {
         *state.settings().expect("settings lock should be available") = original_settings.clone();
         {
             let mut session = state.session().expect("session lock should be available");
-            session.unlock(
-                vault_path.clone(),
-                Zeroizing::new(password),
-                meta,
-                vec![entry.clone()],
-            );
+            session.unlock(vault_path.clone(), password, meta, vec![entry.clone()]);
             session.file_snapshot = Some(snapshot);
         }
         fs::write(&vault_path, b"external test edit").expect("write external fixture");
@@ -1125,7 +1120,7 @@ mod tests {
         let state = AppState::default();
         let root = unique_temp_dir();
         let vault_path = root.join("revision-retention.arca");
-        let password = test_credential("vault");
+        let password = test_vault_passphrase();
         let (meta, snapshot) =
             core_vault::create_vault_with_snapshot(&vault_path, &password, "Revision Retention")
                 .expect("create vault");
@@ -1133,12 +1128,7 @@ mod tests {
 
         {
             let mut session = state.session().expect("session lock should be available");
-            session.unlock(
-                vault_path.clone(),
-                Zeroizing::new(password.clone()),
-                meta,
-                vec![entry],
-            );
+            session.unlock(vault_path.clone(), password.clone(), meta, vec![entry]);
             session.file_snapshot = Some(snapshot);
         }
 
@@ -1173,6 +1163,15 @@ mod tests {
         assert_eq!(persisted_entries[0].revisions.len(), 2);
 
         fs::remove_dir_all(root).expect("remove revision retention fixture");
+    }
+
+    fn test_vault_passphrase() -> Zeroizing<String> {
+        Zeroizing::new(
+            generate_password(GeneratorConfigDto::default())
+                .expect("generate fixture passphrase")
+                .expose_secret()
+                .to_owned(),
+        )
     }
 
     fn test_credential(label: &str) -> String {
