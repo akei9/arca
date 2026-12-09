@@ -64,11 +64,20 @@ pub fn unlock_vault(
     password: String,
     state: State<'_, AppState>,
 ) -> Result<VaultInfo, ArcaError> {
+    let password = Zeroizing::new(password);
+    unlock_vault_in_state(path, password, state.inner())
+}
+
+fn unlock_vault_in_state(
+    path: String,
+    password: Zeroizing<String>,
+    state: &AppState,
+) -> Result<VaultInfo, ArcaError> {
     let vault_path = PathBuf::from(&path);
     let (meta, entries) = core_vault::open_vault(&vault_path, &password)?;
     let info = vault_info(&vault_path, &meta, entries.len());
     let mut session = state.session()?;
-    session.unlock(vault_path, Zeroizing::new(password), meta, entries);
+    session.unlock(vault_path, password, meta, entries);
 
     Ok(info)
 }
@@ -715,9 +724,9 @@ mod tests {
         entry_metadata_dto, entry_patch_from_dto, generate_password, get_entry_in_state,
         get_entry_revisions_in_state, inspect_vault_path_for, remember_current_vault_in_state,
         reveal_entry_password_in_state, reveal_entry_revision_password_in_state,
-        revision_dto_from_revision, suggest_paths_for, update_settings_in_state,
-        validate_entry_password, validate_optional_entry_password, CreateEntryDto,
-        GeneratorConfigDto, PathInspectionKind, UpdateEntryDto,
+        revision_dto_from_revision, suggest_paths_for, unlock_vault_in_state,
+        update_settings_in_state, validate_entry_password, validate_optional_entry_password,
+        CreateEntryDto, GeneratorConfigDto, PathInspectionKind, UpdateEntryDto,
     };
     use crate::error::ArcaError;
     use crate::preferences::PreferencesState;
@@ -732,6 +741,79 @@ mod tests {
     use vault_core::types::VaultMeta;
     use vault_core::vault as core_vault;
     use zeroize::Zeroizing;
+
+    #[test]
+    fn desktop_unlock_rejects_an_incorrect_passphrase_without_retaining_a_session() {
+        let state = AppState::default();
+        let directory = unique_temp_dir();
+        let vault_path = directory.join("fixture.arca");
+        let passphrase = synthetic_unlock_passphrase();
+        core_vault::create_vault(&vault_path, &passphrase, "Unlock fixture")
+            .expect("create synthetic vault");
+
+        let error = unlock_vault_in_state(
+            vault_path.display().to_string(),
+            synthetic_unlock_passphrase(),
+            &state,
+        )
+        .expect_err("wrong passphrase must fail");
+
+        assert_eq!(error.code, "invalid_password");
+        let session = state.session().expect("read vault session");
+        assert!(session.master_password.is_none());
+        assert!(session.vault_path.is_none());
+        assert!(session.meta.is_none());
+        assert!(session.last_active.is_none());
+        assert!(session.entries.is_empty());
+
+        fs::remove_dir_all(directory).expect("remove unlock fixture");
+    }
+
+    #[test]
+    fn desktop_unlock_moves_the_passphrase_and_preserves_it_when_another_vault_cannot_open() {
+        let state = AppState::default();
+        let directory = unique_temp_dir();
+        let vault_path = directory.join("fixture.arca");
+        let passphrase = synthetic_unlock_passphrase();
+        core_vault::create_vault(&vault_path, &passphrase, "Unlock fixture")
+            .expect("create synthetic vault");
+        let original_buffer = passphrase.as_ptr();
+
+        unlock_vault_in_state(vault_path.display().to_string(), passphrase, &state)
+            .expect("open synthetic vault");
+        let original_activity = state.session().expect("read activity").last_active;
+        assert!(original_activity.is_some());
+
+        let missing_path = directory.join("missing.arca");
+        let error = unlock_vault_in_state(
+            missing_path.display().to_string(),
+            synthetic_unlock_passphrase(),
+            &state,
+        )
+        .expect_err("a missing vault must fail");
+
+        assert_eq!(error.code, "file_not_found");
+        let session = state.session().expect("read vault session");
+        assert_eq!(session.vault_path.as_deref(), Some(vault_path.as_path()));
+        assert_eq!(session.last_active, original_activity);
+        let retained_passphrase = session
+            .master_password
+            .as_ref()
+            .expect("retain original passphrase");
+        // Compare allocation identity without reading the passphrase bytes.
+        assert!(std::ptr::eq(retained_passphrase.as_ptr(), original_buffer));
+
+        fs::remove_dir_all(directory).expect("remove unlock fixture");
+    }
+
+    fn synthetic_unlock_passphrase() -> Zeroizing<String> {
+        Zeroizing::new(
+            generate_password(GeneratorConfigDto::default())
+                .expect("generate synthetic passphrase")
+                .expose_secret()
+                .to_owned(),
+        )
+    }
 
     #[test]
     fn entry_dto_masks_password_for_list_views() {
