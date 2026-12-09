@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use vault_core::entry::DEFAULT_ENTRY_REVISION_LIMIT;
+use vault_core::vault::VaultFileSnapshot;
 use vault_core::{VaultEntry, VaultMeta};
 use zeroize::Zeroizing;
 
@@ -37,6 +38,7 @@ impl Default for AppState {
 pub struct SessionState {
     pub master_password: Option<Zeroizing<String>>,
     pub vault_path: Option<PathBuf>,
+    pub file_snapshot: Option<VaultFileSnapshot>,
     pub entries: Vec<VaultEntry>,
     pub meta: Option<VaultMeta>,
     pub last_active: Option<Instant>,
@@ -52,6 +54,7 @@ impl SessionState {
     ) {
         self.master_password = Some(master_password);
         self.vault_path = Some(vault_path);
+        self.file_snapshot = None;
         self.entries = entries;
         self.meta = Some(meta);
         self.touch();
@@ -60,6 +63,7 @@ impl SessionState {
     pub fn lock(&mut self) {
         self.master_password = None;
         self.vault_path = None;
+        self.file_snapshot = None;
         self.entries.clear();
         self.meta = None;
         self.last_active = None;

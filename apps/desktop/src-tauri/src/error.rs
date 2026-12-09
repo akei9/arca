@@ -46,6 +46,18 @@ impl From<VaultError> for ArcaError {
             VaultError::EncryptionError(_) => ErrorCode::EncryptionError,
             VaultError::DecryptionError(_) => ErrorCode::DecryptionError,
             VaultError::IoError(_) => ErrorCode::IoError,
+            VaultError::ExternalFileChanged => {
+                return Self::new(
+                    ErrorCode::ExternalFileChanged.to_string(),
+                    "Vault file changed outside Arca. Reopen the vault before saving.",
+                );
+            }
+            VaultError::SaveCommitUncertain => {
+                return Self::new(
+                    ErrorCode::SaveFailed.to_string(),
+                    "Arca couldn't verify the save. Reopen the vault to check whether changes were saved.",
+                );
+            }
             VaultError::SerializationError(_) => ErrorCode::SerializationError,
         };
 

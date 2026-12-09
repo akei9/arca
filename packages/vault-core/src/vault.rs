@@ -1,17 +1,19 @@
-use std::fs::{self, File};
-use std::io::{BufWriter, Cursor, ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::io::{Cursor, ErrorKind};
+use std::path::Path;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use keepass::config::{DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig};
 use keepass::db::{Entry as KeepassEntry, EntryId, EntryMut};
 use keepass::error::{DatabaseKeyError, DatabaseOpenError, DatabaseSaveError};
 use keepass::{Database, DatabaseKey};
-use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 use crate::error::VaultError;
 use crate::types::{EntryRevision, VaultEntry, VaultMeta};
+
+mod file;
+pub use file::VaultFileSnapshot;
 
 const FIELD_TITLE: &str = "Title";
 const FIELD_USERNAME: &str = "UserName";
@@ -60,6 +62,21 @@ pub fn open_vault(path: &Path, password: &str) -> Result<(VaultMeta, Vec<VaultEn
     open_vault_reader(&mut file, password)
 }
 
+/// Open the exact encrypted bytes represented by the returned file snapshot.
+pub fn open_vault_with_snapshot(
+    path: &Path,
+    password: &str,
+) -> Result<(VaultMeta, Vec<VaultEntry>, VaultFileSnapshot), VaultError> {
+    let (encrypted, snapshot) = file::read_snapshot(path).map_err(|error| match error {
+        VaultError::IoError(ref io_error) if io_error.kind() == ErrorKind::NotFound => {
+            VaultError::FileNotFound(path.display().to_string())
+        }
+        _ => error,
+    })?;
+    let (meta, entries) = open_vault_bytes(&encrypted, password)?;
+    Ok((meta, entries, snapshot))
+}
+
 pub fn open_vault_bytes(
     encrypted_vault: &[u8],
     password: &str,
@@ -80,44 +97,51 @@ fn open_vault_reader(
     Ok((meta, entries))
 }
 
-/// Serialize entries back to KDBX and write to disk atomically.
+/// Save a KDBX atomically, detecting changes during this save attempt.
+///
+/// Callers holding an earlier snapshot should use [save_vault_if_unchanged].
 pub fn save_vault(
     path: &Path,
     password: &str,
     meta: &VaultMeta,
     entries: &[VaultEntry],
 ) -> Result<(), VaultError> {
-    let tmp_path = tmp_path_for(path);
-    let result = write_vault_file(&tmp_path, password, meta, entries)
-        .and_then(|()| fs::rename(&tmp_path, path).map_err(VaultError::IoError));
+    let previous = match file::read_snapshot(path) {
+        Ok((_, snapshot)) => Some(snapshot),
+        Err(VaultError::IoError(error)) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let encrypted = save_vault_bytes(password, meta, entries)?;
+    file::commit(path, &encrypted, previous.as_ref())?;
+    Ok(())
+}
 
-    if result.is_err() {
-        let _cleanup_result = fs::remove_file(&tmp_path);
-    }
-
-    result
+/// Replace a previously read or saved vault only if its snapshot is unchanged.
+pub fn save_vault_if_unchanged(
+    path: &Path,
+    previous: &VaultFileSnapshot,
+    password: &str,
+    meta: &VaultMeta,
+    entries: &[VaultEntry],
+) -> Result<VaultFileSnapshot, VaultError> {
+    let encrypted = save_vault_bytes(password, meta, entries)?;
+    file::commit(path, &encrypted, Some(previous))
 }
 
 /// Create a new empty KDBX vault at path.
 pub fn create_vault(path: &Path, password: &str, name: &str) -> Result<VaultMeta, VaultError> {
-    let meta = new_vault_meta(name);
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut staged_file = NamedTempFile::new_in(parent)?;
+    create_vault_with_snapshot(path, password, name).map(|(meta, _)| meta)
+}
 
-    write_vault(&mut staged_file, password, &meta, &[])?;
-    staged_file.as_file().sync_all()?;
-    staged_file
-        .persist_noclobber(path)
-        .map_err(|error| VaultError::IoError(error.error))?;
-    #[cfg(unix)]
-    {
-        File::open(parent)?.sync_all()?;
-    }
-
-    Ok(meta)
+/// Create a vault without replacing an existing file and return its committed snapshot.
+pub fn create_vault_with_snapshot(
+    path: &Path,
+    password: &str,
+    name: &str,
+) -> Result<(VaultMeta, VaultFileSnapshot), VaultError> {
+    let (meta, encrypted) = create_vault_bytes(password, name)?;
+    let snapshot = file::commit(path, &encrypted, None)?;
+    Ok((meta, snapshot))
 }
 
 pub fn create_vault_bytes(password: &str, name: &str) -> Result<(VaultMeta, Vec<u8>), VaultError> {
@@ -151,33 +175,6 @@ fn new_vault_meta(name: &str) -> VaultMeta {
         created_at: now.clone(),
         modified_at: now,
     }
-}
-
-fn write_vault_file(
-    path: &Path,
-    password: &str,
-    meta: &VaultMeta,
-    entries: &[VaultEntry],
-) -> Result<(), VaultError> {
-    let file = File::create(path)?;
-    let mut writer = BufWriter::new(file);
-
-    write_vault(&mut writer, password, meta, entries)
-}
-
-fn write_vault(
-    writer: &mut dyn Write,
-    password: &str,
-    meta: &VaultMeta,
-    entries: &[VaultEntry],
-) -> Result<(), VaultError> {
-    let database = database_from_entries(meta, entries)?;
-    let key = DatabaseKey::new().with_password(password);
-
-    database.save(writer, key).map_err(map_save_error)?;
-    writer.flush()?;
-
-    Ok(())
 }
 
 fn database_from_entries(meta: &VaultMeta, entries: &[VaultEntry]) -> Result<Database, VaultError> {
@@ -331,12 +328,6 @@ fn naive_to_rfc3339(value: &NaiveDateTime) -> String {
     DateTime::<Utc>::from_naive_utc_and_offset(*value, Utc).to_rfc3339()
 }
 
-fn tmp_path_for(path: &Path) -> PathBuf {
-    let mut tmp_path = path.as_os_str().to_os_string();
-    tmp_path.push(".tmp");
-    PathBuf::from(tmp_path)
-}
-
 fn map_open_error(error: DatabaseOpenError) -> VaultError {
     match error {
         DatabaseOpenError::Key(DatabaseKeyError::IncorrectKey) => VaultError::InvalidPassword,
@@ -375,19 +366,33 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        create_vault, create_vault_bytes, open_vault, open_vault_bytes, save_vault,
-        save_vault_bytes, tmp_path_for, FIELD_REVISIONS,
+        create_vault, create_vault_bytes, create_vault_with_snapshot, open_vault, open_vault_bytes,
+        open_vault_with_snapshot, save_vault, save_vault_bytes, save_vault_if_unchanged,
+        FIELD_REVISIONS,
     };
     use crate::entry::{create_entry, update_entry, EntryPatch};
     use crate::error::VaultError;
     use crate::types::VaultMeta;
 
     #[test]
-    fn tmp_path_appends_tmp_suffix() {
+    fn save_returns_a_snapshot_that_matches_the_next_authenticated_open() {
+        let directory = tempfile::tempdir().expect("create fixture directory");
+        let path = directory.path().join("vault.kdbx");
+        let password = test_vault_password();
+        let (meta, original) =
+            create_vault_with_snapshot(&path, &password, "Fixture").expect("create vault");
+        let new =
+            save_vault_if_unchanged(&path, &original, &password, &meta, &[]).expect("save vault");
+        let (_, _, reopened) =
+            open_vault_with_snapshot(&path, &password).expect("open saved vault");
+        let bytes = std::fs::read(&path).expect("read encrypted vault bytes");
+
+        assert_ne!(original.digest(), new.digest());
         assert_eq!(
-            tmp_path_for(Path::new("/tmp/example.kdbx")),
-            Path::new("/tmp/example.kdbx.tmp")
+            new.digest(),
+            crate::quick_unlock::encrypted_vault_digest(&bytes)
         );
+        assert_eq!(new, reopened);
     }
 
     #[test]
@@ -528,7 +533,6 @@ mod tests {
         for (case, meta) in cases {
             let dir = tempfile::tempdir().expect("tempdir should be created");
             let path = dir.path().join(format!("{case}.kdbx"));
-            let tmp_path = tmp_path_for(&path);
             let vault_password = test_vault_password();
             let entry = create_entry("GitHub", "arca", &test_entry_credential());
 
@@ -540,7 +544,13 @@ mod tests {
                 "{case} should return a serialization error",
             );
             assert!(!path.exists(), "{case} should not write the target vault");
-            assert!(!tmp_path.exists(), "{case} should not leave a temp vault");
+            assert_eq!(
+                dir.path()
+                    .read_dir()
+                    .expect("list staging directory")
+                    .count(),
+                0
+            );
         }
     }
 
