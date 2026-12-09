@@ -47,6 +47,7 @@
         "font-src": "'self'",
         "img-src": "'self'",
         "connect-src": "ipc: http://ipc.localhost ws://127.0.0.1:5173",
+        "worker-src": "blob:",
         "base-uri": "'none'",
         "form-action": "'none'",
         "frame-ancestors": "'none'"
