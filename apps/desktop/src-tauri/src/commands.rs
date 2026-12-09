@@ -64,11 +64,12 @@ pub fn unlock_vault(
     password: String,
     state: State<'_, AppState>,
 ) -> Result<VaultInfo, ArcaError> {
+    let password = Zeroizing::new(password);
     let vault_path = PathBuf::from(&path);
     let (meta, entries) = core_vault::open_vault(&vault_path, &password)?;
     let info = vault_info(&vault_path, &meta, entries.len());
     let mut session = state.session()?;
-    session.unlock(vault_path, Zeroizing::new(password), meta, entries);
+    session.unlock(vault_path, password, meta, entries);
 
     Ok(info)
 }
