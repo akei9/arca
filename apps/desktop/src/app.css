@@ -5,13 +5,11 @@
    Terminal vibe: tabs · framed panels · status bar · prompt fields
    ─────────────────────────────────────────────────────────── */
 
-@import url('https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,300;12..96,400;12..96,500;12..96,600;12..96,700;12..96,800&family=Funnel+Sans:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
-
 :root {
   /* ── Type stack ─────────────────────────────────────────── */
-  --font-display: 'Bricolage Grotesque', 'Bricolage', ui-sans-serif, system-ui, sans-serif;
-  --font-body:    'Funnel Sans', ui-sans-serif, system-ui, sans-serif;
-  --font-mono:    'JetBrains Mono', ui-monospace, 'SF Mono', monospace;
+  --font-display: 'Bricolage Grotesque Variable', 'Bricolage', ui-sans-serif, system-ui, sans-serif;
+  --font-body:    'Funnel Sans Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-mono:    'JetBrains Mono Variable', ui-monospace, 'SF Mono', monospace;
 
   /* ── Brand palette ──────────────────────────────────────── */
   --ink:    #14110D;
