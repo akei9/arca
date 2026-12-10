@@ -199,6 +199,73 @@ fn routine_locks_and_verified_saves_preserve_the_original_window() {
 }
 
 #[test]
+fn failed_passphrase_operations_preserve_the_quick_unlocked_vault() {
+    let fixture = Fixture::new();
+    let session = &fixture.session;
+    let issued = fixture.enroll();
+    session.lock().unwrap();
+    fixture.redeem(&issued).unwrap();
+    let activity = session
+        .state()
+        .unwrap()
+        .vault
+        .as_ref()
+        .unwrap()
+        .last_native_activity;
+
+    assert_error(
+        session.unlock(fixture.path.clone(), fixture_passphrase()),
+        ErrorCode::InvalidPassword,
+    );
+    assert_error(
+        session.create(
+            fixture.path.clone(),
+            fixture_passphrase(),
+            "Existing destination",
+        ),
+        ErrorCode::IoError,
+    );
+    assert_eq!(session.current_path().unwrap(), fixture.path);
+    {
+        let state = session.state().unwrap();
+        let vault = state.vault.as_ref().unwrap();
+        assert!(vault.opened_with_quick_unlock);
+        assert_eq!(vault.last_native_activity, activity);
+    }
+    assert!(!session.take_inactivity_lock_notification().unwrap());
+    assert_eq!(
+        session.lock_for_quick_unlock().unwrap(),
+        Some(issued.enrollment_id.clone())
+    );
+    fixture.redeem(&issued).unwrap();
+
+    session
+        .unlock(fixture.path.clone(), fixture.passphrase.clone())
+        .unwrap();
+    assert!(session.quick_unlock_enrollment_id().unwrap().is_none());
+    assert!(!session.is_locked().unwrap());
+}
+
+#[test]
+fn a_failed_passphrase_operation_invalidates_the_pending_prompt_only() {
+    let fixture = Fixture::new();
+    let session = &fixture.session;
+    let issued = fixture.enroll();
+    session.lock().unwrap();
+    let attempt = session.prepare_quick_unlock(&fixture.path).unwrap();
+
+    assert_error(
+        session.unlock(fixture.path.clone(), fixture_passphrase()),
+        ErrorCode::InvalidPassword,
+    );
+    assert_error(
+        session.redeem_quick_unlock(attempt, credential(&issued)),
+        ErrorCode::QuickUnlockUnavailable,
+    );
+    fixture.redeem(&issued).unwrap();
+}
+
+#[test]
 fn different_vault_with_the_same_passphrase_retires_enrollment() {
     let fixture = Fixture::new();
     let issued = fixture.enroll();
@@ -506,6 +573,47 @@ fn either_clock_can_expire_the_window_and_backward_samples_retire_it() {
         assert!(window.check(Some(later)));
         assert!(!window.check(regressed));
     }
+}
+
+#[test]
+fn passphrase_publication_keeps_the_authentication_samples_only_if_unexpired() {
+    let fixture = Fixture::new();
+    fixture.authenticate();
+    let session = &fixture.session;
+    let current_window = DesktopQuickUnlockWindow::start().unwrap();
+    let authenticated = current_window.authenticated;
+    let generation = session.begin_passphrase_operation().unwrap();
+    {
+        let mut state = session.state().unwrap();
+        state
+            .finish_passphrase_operation(generation, Some(current_window))
+            .unwrap();
+        let effective = &state.quick_unlock_window.as_ref().unwrap().authenticated;
+        assert_eq!(effective.monotonic, authenticated.monotonic);
+        assert_eq!(effective.wall, authenticated.wall);
+    }
+
+    let expired = ClockSample {
+        wall: authenticated.wall - QUICK_UNLOCK_WINDOW,
+        ..authenticated
+    };
+    let expired_window = DesktopQuickUnlockWindow {
+        authenticated: expired,
+        last: expired,
+    };
+    let generation = session.begin_passphrase_operation().unwrap();
+    {
+        let mut state = session.state().unwrap();
+        state
+            .finish_passphrase_operation(generation, Some(expired_window))
+            .unwrap();
+        assert!(state.quick_unlock_window.is_none());
+        assert!(state.vault.is_some());
+    }
+    assert_error(
+        session.issue_quick_unlock(),
+        ErrorCode::QuickUnlockUnavailable,
+    );
 }
 
 #[test]

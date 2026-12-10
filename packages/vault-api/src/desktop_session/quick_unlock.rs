@@ -43,6 +43,10 @@ impl DesktopQuickUnlockWindow {
         })
     }
 
+    pub(super) fn validate_at_publication(mut self) -> Option<Self> {
+        self.check(ClockSample::read()).then_some(self)
+    }
+
     fn check(&mut self, now: Option<ClockSample>) -> bool {
         let Some(now) = now else { return false };
         if now.monotonic < self.last.monotonic

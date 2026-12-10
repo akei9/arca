@@ -95,11 +95,11 @@ fn full_lock_rejects_an_earlier_passphrase_operation_on_the_default_profile() {
     let generation = session.begin_passphrase_operation().unwrap();
     session.require_master_passphrase().unwrap();
 
-    let state = session.state().unwrap();
+    let mut state = session.state().unwrap();
     assert!(state.vault.is_none());
     assert_eq!(
         state
-            .finish_passphrase_operation(generation)
+            .finish_passphrase_operation(generation, None)
             .unwrap_err()
             .code,
         ErrorCode::VaultLocked

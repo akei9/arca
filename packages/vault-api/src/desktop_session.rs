@@ -163,8 +163,13 @@ impl DesktopVaultSession {
         let generation = self.begin_passphrase_operation()?;
         let (meta, entries, snapshot) =
             core_vault::open_vault_with_snapshot(&path, passphrase.expose_secret())?;
+        let window = if self.client.allows(Capability::QuickUnlock) {
+            DesktopQuickUnlockWindow::start()
+        } else {
+            None
+        };
         let mut state = self.state()?;
-        state.finish_passphrase_operation(generation)?;
+        state.finish_passphrase_operation(generation, window)?;
         let vault = UnlockedDesktopVault {
             path,
             passphrase,
@@ -176,12 +181,6 @@ impl DesktopVaultSession {
             opened_with_quick_unlock: false,
         };
         let summary = vault.summary();
-        state.inactivity_lock_pending = false;
-        state.quick_unlock_window = if self.client.allows(Capability::QuickUnlock) {
-            DesktopQuickUnlockWindow::start()
-        } else {
-            None
-        };
         state.vault = Some(vault);
         Ok(summary)
     }
@@ -213,9 +212,8 @@ impl DesktopVaultSession {
             .state()
             .map_err(|_| DesktopSessionError::VaultCreatedButNotOpened)?;
         state
-            .finish_passphrase_operation(generation)
+            .finish_passphrase_operation(generation, None)
             .map_err(|_| DesktopSessionError::VaultCreatedButNotOpened)?;
-        state.inactivity_lock_pending = false;
         state.vault = Some(UnlockedDesktopVault {
             path,
             passphrase,
@@ -262,7 +260,8 @@ impl DesktopVaultSession {
     fn begin_passphrase_operation(&self) -> Result<u64, DesktopSessionError> {
         let mut state = self.state()?;
         state.check_deadlines();
-        state.retire_quick_unlock();
+        // Cancel earlier operations while preserving the current vault until authentication succeeds.
+        state.advance_generation();
         Ok(state.generation)
     }
 
@@ -534,10 +533,18 @@ fn monotonic_now() -> Option<Duration> {
 }
 
 impl DesktopSessionState {
-    fn finish_passphrase_operation(&self, generation: u64) -> Result<(), ApiError> {
+    fn finish_passphrase_operation(
+        &mut self,
+        generation: u64,
+        window: Option<DesktopQuickUnlockWindow>,
+    ) -> Result<(), ApiError> {
         if generation != self.generation {
             return Err(ApiError::stable(ErrorCode::VaultLocked));
         }
+        self.retire_quick_unlock();
+        self.inactivity_lock_pending = false;
+        self.quick_unlock_window =
+            window.and_then(DesktopQuickUnlockWindow::validate_at_publication);
         Ok(())
     }
 }
