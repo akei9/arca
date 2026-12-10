@@ -17,6 +17,11 @@ pub struct VaultFileSnapshot {
 }
 
 impl VaultFileSnapshot {
+    /// Canonical path recorded during the checked read or commit.
+    pub fn canonical_path(&self) -> &Path {
+        &self.path
+    }
+
     /// SHA-256 of the encrypted bytes Arca read or committed.
     pub fn digest(&self) -> [u8; 32] {
         self.digest

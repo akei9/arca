@@ -1,10 +1,12 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::sync::atomic::Ordering;
 use std::time::UNIX_EPOCH;
 
 use super::*;
+use crate::desktop_session::PendingWrite;
 use crate::{generate_secret, ClientKind, CreateEntryRequest, GeneratorParams};
 
 struct Fixture {
@@ -218,6 +220,35 @@ fn different_vault_with_the_same_passphrase_retires_enrollment() {
 }
 
 #[test]
+fn a_canonical_alias_can_unlock_but_retargeting_it_invalidates_the_attempt() {
+    let fixture = Fixture::new();
+    let alias = fixture.directory.path().join("alias.kdbx");
+    symlink(&fixture.path, &alias).unwrap();
+    let session = &fixture.session;
+    session.lock().unwrap();
+    session
+        .unlock(alias.clone(), fixture.passphrase.clone())
+        .unwrap();
+    let issued = session.issue_quick_unlock().unwrap();
+    session.confirm_quick_unlock(&issued.enrollment_id).unwrap();
+    session.lock().unwrap();
+    fixture.redeem(&issued).unwrap();
+    assert_eq!(session.current_path().unwrap(), fixture.path);
+
+    let other_path = fixture.directory.path().join("other.kdbx");
+    fs::copy(&fixture.path, &other_path).unwrap();
+    session.lock().unwrap();
+    let attempt = session.prepare_quick_unlock(&alias).unwrap();
+    fs::remove_file(&alias).unwrap();
+    symlink(other_path, &alias).unwrap();
+    assert_error(
+        session.redeem_quick_unlock(attempt, credential(&issued)),
+        ErrorCode::QuickUnlockUnavailable,
+    );
+    assert!(session.quick_unlock_enrollment_id().unwrap().is_none());
+}
+
+#[test]
 fn byte_identical_replacement_after_prompt_preparation_retires_enrollment() {
     let fixture = Fixture::new();
     let issued = fixture.enroll();
@@ -248,7 +279,9 @@ fn replacement_after_kdbx_authentication_blocks_publication() {
     fixture.replace_with_identical_bytes();
 
     assert_error(
-        fixture.session.finish_quick_unlock(&attempt, Ok(staged)),
+        fixture
+            .session
+            .finish_quick_unlock(&attempt, Ok(staged), snapshot_matches),
         ErrorCode::QuickUnlockUnavailable,
     );
     assert!(fixture
@@ -282,12 +315,30 @@ fn locking_during_an_unfinished_save_retires_enrollment() {
     let fixture = Fixture::new();
     let issued = fixture.enroll();
     let session = &fixture.session;
-    session.save_in_progress.store(true, Ordering::Release);
-    assert!(session.lock_for_quick_unlock().unwrap().is_none());
-    session.save_in_progress.store(false, Ordering::Release);
+    {
+        let _pending_write = PendingWrite::begin(&session.write_in_progress);
+        assert!(session.lock_for_quick_unlock().unwrap().is_none());
+    }
 
     assert!(session.is_locked().unwrap());
     assert_error(fixture.redeem(&issued), ErrorCode::QuickUnlockUnavailable);
+}
+
+#[test]
+fn an_early_staging_failure_clears_the_pending_write_marker() {
+    let fixture = Fixture::new();
+    let issued = fixture.enroll();
+    let session = &fixture.session;
+    let result: Result<(), _> = session.with_staged_write(ApiOperation::CreateEntry, |_| {
+        assert!(session.write_in_progress.load(Ordering::Acquire));
+        Err(ApiError::stable(ErrorCode::InvalidInput).into())
+    });
+    assert_error(result, ErrorCode::InvalidInput);
+    assert!(!session.write_in_progress.load(Ordering::Acquire));
+    assert_eq!(
+        session.lock_for_quick_unlock().unwrap(),
+        Some(issued.enrollment_id)
+    );
 }
 
 #[test]
@@ -326,7 +377,7 @@ fn routine_and_full_lock_discard_an_authenticated_but_unpublished_unlock() {
     let (attempt, staged) = stage_unlock(&fixture, &issued);
     session.lock().unwrap();
     assert_error(
-        session.finish_quick_unlock(&attempt, Ok(staged)),
+        session.finish_quick_unlock(&attempt, Ok(staged), snapshot_matches),
         ErrorCode::QuickUnlockUnavailable,
     );
     assert_eq!(
@@ -335,9 +386,12 @@ fn routine_and_full_lock_discard_an_authenticated_but_unpublished_unlock() {
     );
 
     let (attempt, staged) = stage_unlock(&fixture, &issued);
-    session.require_master_passphrase().unwrap();
     assert_error(
-        session.finish_quick_unlock(&attempt, Ok(staged)),
+        session.finish_quick_unlock(&attempt, Ok(staged), |path, snapshot| {
+            assert!(session.state.try_lock().is_ok());
+            session.require_master_passphrase().unwrap();
+            snapshot_matches(path, snapshot)
+        }),
         ErrorCode::QuickUnlockUnavailable,
     );
     assert!(session.quick_unlock_enrollment_id().unwrap().is_none());
@@ -353,27 +407,53 @@ fn stale_prompt_and_revocation_cannot_affect_a_new_vault_enrollment() {
     let (attempt, staged) = stage_unlock(&fixture, &old);
 
     let other_path = fixture.directory.path().join("other.kdbx");
-    session
-        .create(other_path.clone(), fixture.passphrase.clone(), "Other")
-        .unwrap();
-    session.lock().unwrap();
-    session
-        .unlock(other_path.clone(), fixture.passphrase.clone())
-        .unwrap();
-    let new = session.issue_quick_unlock().unwrap();
-    session.confirm_quick_unlock(&new.enrollment_id).unwrap();
-    session.lock().unwrap();
-    session.revoke_quick_unlock(&old.enrollment_id).unwrap();
+    let mut new = None;
     assert_error(
-        session.finish_quick_unlock(&attempt, Ok(staged)),
+        session.finish_quick_unlock(&attempt, Ok(staged), |_, _| {
+            assert!(session.state.try_lock().is_ok());
+            session.revoke_quick_unlock(&old.enrollment_id).unwrap();
+            session
+                .create(other_path.clone(), fixture.passphrase.clone(), "Other")
+                .unwrap();
+            session.lock().unwrap();
+            session
+                .unlock(other_path.clone(), fixture.passphrase.clone())
+                .unwrap();
+            let issued = session.issue_quick_unlock().unwrap();
+            session.confirm_quick_unlock(&issued.enrollment_id).unwrap();
+            session.lock().unwrap();
+            session.revoke_quick_unlock(&old.enrollment_id).unwrap();
+            new = Some(issued);
+            false
+        }),
         ErrorCode::QuickUnlockUnavailable,
     );
 
+    let new = new.unwrap();
     let next = session.prepare_quick_unlock(&other_path).unwrap();
     session.redeem_quick_unlock(next, credential(&new)).unwrap();
     assert_eq!(session.current_path().unwrap(), other_path);
     session.revoke_quick_unlock(&new.enrollment_id).unwrap();
     assert!(session.is_locked().unwrap());
+}
+
+#[test]
+fn inactivity_starts_after_final_snapshot_verification() {
+    let fixture = Fixture::new();
+    let issued = fixture.enroll();
+    let session = &fixture.session;
+    session.lock().unwrap();
+    let (attempt, staged) = stage_unlock(&fixture, &issued);
+    let mut verification_finished = None;
+    session
+        .finish_quick_unlock(&attempt, Ok(staged), |path, snapshot| {
+            let matches = snapshot_matches(path, snapshot);
+            verification_finished = monotonic_now();
+            matches
+        })
+        .unwrap();
+    let state = session.state().unwrap();
+    assert!(state.vault.as_ref().unwrap().last_native_activity >= verification_finished.unwrap());
 }
 
 #[test]
@@ -471,18 +551,11 @@ fn expiry_fully_locks_only_a_quick_unlock_session_with_inactivity_disabled() {
 fn stage_unlock(
     fixture: &Fixture,
     issued: &IssuedQuickUnlock,
-) -> (DesktopQuickUnlockAttempt, UnlockedDesktopVault) {
+) -> (DesktopQuickUnlockAttempt, StagedQuickUnlock) {
     let session = &fixture.session;
     let attempt = session.prepare_quick_unlock(&fixture.path).unwrap();
-    let binding = session
-        .state()
-        .unwrap()
-        .current_attempt(&attempt)
-        .unwrap()
-        .binding
-        .clone();
     let staged = session
-        .open_quick_unlock(&attempt, binding, credential(issued))
+        .open_quick_unlock(&attempt, credential(issued))
         .unwrap();
     (attempt, staged)
 }

@@ -33,6 +33,8 @@ pub const DEFAULT_AUTO_LOCK_TIMEOUT_MINUTES: u64 = 15;
 pub enum DesktopSessionError {
     #[error("Application state is unavailable")]
     StateUnavailable,
+    #[error("The vault was created. Open the existing vault with its master passphrase.")]
+    VaultCreatedButNotOpened,
     #[error(transparent)]
     Vault(#[from] ApiError),
 }
@@ -71,7 +73,7 @@ impl From<VaultError> for DesktopSessionError {
 pub struct DesktopVaultSession {
     client: ClientKind,
     state: Mutex<DesktopSessionState>,
-    save_in_progress: AtomicBool,
+    write_in_progress: AtomicBool,
 }
 
 impl Default for DesktopVaultSession {
@@ -80,7 +82,7 @@ impl Default for DesktopVaultSession {
         Self {
             client: ClientKind::DesktopApp,
             state: Mutex::default(),
-            save_in_progress: AtomicBool::new(false),
+            write_in_progress: AtomicBool::new(false),
         }
     }
 }
@@ -175,12 +177,17 @@ impl DesktopVaultSession {
         };
         let summary = vault.summary();
         state.inactivity_lock_pending = false;
-        state.quick_unlock_window = generation.and_then(|_| DesktopQuickUnlockWindow::start());
+        state.quick_unlock_window = if self.client.allows(Capability::QuickUnlock) {
+            DesktopQuickUnlockWindow::start()
+        } else {
+            None
+        };
         state.vault = Some(vault);
         Ok(summary)
     }
 
     /// Create a new vault and install its authenticated session after the save.
+    /// If the session was superseded after commit, the caller can open the created file.
     pub fn create(
         &self,
         path: PathBuf,
@@ -191,8 +198,23 @@ impl DesktopVaultSession {
         let generation = self.begin_passphrase_operation()?;
         let (meta, snapshot) =
             core_vault::create_vault_with_snapshot(&path, passphrase.expose_secret(), name)?;
-        let mut state = self.state()?;
-        state.finish_passphrase_operation(generation)?;
+        self.finish_create(generation, path, passphrase, meta, snapshot)
+    }
+
+    fn finish_create(
+        &self,
+        generation: u64,
+        path: PathBuf,
+        passphrase: SecretString,
+        meta: VaultMeta,
+        snapshot: VaultFileSnapshot,
+    ) -> Result<(), DesktopSessionError> {
+        let mut state = self
+            .state()
+            .map_err(|_| DesktopSessionError::VaultCreatedButNotOpened)?;
+        state
+            .finish_passphrase_operation(generation)
+            .map_err(|_| DesktopSessionError::VaultCreatedButNotOpened)?;
         state.inactivity_lock_pending = false;
         state.vault = Some(UnlockedDesktopVault {
             path,
@@ -217,10 +239,10 @@ impl DesktopVaultSession {
     fn lock_state(&self) -> Result<MutexGuard<'_, DesktopSessionState>, DesktopSessionError> {
         // A lock requested during a pending write must retire enrollment even if the save
         // verifies successfully before Rust can acquire the session mutex.
-        let save_in_progress = self.save_in_progress.load(Ordering::Acquire);
+        let write_in_progress = self.write_in_progress.load(Ordering::Acquire);
         let mut state = self.state()?;
         state.check_deadlines();
-        if save_in_progress {
+        if write_in_progress {
             state.retire_quick_unlock();
         }
         state.routine_lock();
@@ -237,14 +259,11 @@ impl DesktopVaultSession {
         Ok(())
     }
 
-    fn begin_passphrase_operation(&self) -> Result<Option<u64>, DesktopSessionError> {
-        if !self.client.allows(Capability::QuickUnlock) {
-            return Ok(None);
-        }
+    fn begin_passphrase_operation(&self) -> Result<u64, DesktopSessionError> {
         let mut state = self.state()?;
         state.check_deadlines();
         state.retire_quick_unlock();
-        Ok(Some(state.generation))
+        Ok(state.generation)
     }
 
     /// Read native lock state without refreshing inactivity.
@@ -415,6 +434,7 @@ impl DesktopVaultSession {
                 .iter()
                 .any(|entry| entry.revisions.len() > limit)
             {
+                let _pending_write = PendingWrite::begin(&self.write_in_progress);
                 let mut entries = vault.stage_entries();
                 for entry in entries.iter_mut() {
                     core_entry::trim_entry_revisions(entry, limit);
@@ -446,6 +466,7 @@ impl DesktopVaultSession {
             .vault
             .as_ref()
             .ok_or_else(|| ApiError::stable(ErrorCode::VaultLocked))?;
+        let _pending_write = PendingWrite::begin(&self.write_in_progress);
         let (response, entries) = stage(vault)?;
         self.persist_entries(&mut state, entries)?;
         Ok(response)
@@ -460,7 +481,6 @@ impl DesktopVaultSession {
             .vault
             .as_mut()
             .ok_or_else(|| ApiError::stable(ErrorCode::VaultLocked))?;
-        self.save_in_progress.store(true, Ordering::Release);
         let result = vault.persist_entries(entries);
         let now = monotonic_now();
         if state.quick_unlock_window.is_some()
@@ -471,7 +491,6 @@ impl DesktopVaultSession {
             state.update_enrollment_binding();
         }
         state.check_deadlines_at(now);
-        self.save_in_progress.store(false, Ordering::Release);
         result
     }
 
@@ -515,11 +534,27 @@ fn monotonic_now() -> Option<Duration> {
 }
 
 impl DesktopSessionState {
-    fn finish_passphrase_operation(&self, generation: Option<u64>) -> Result<(), ApiError> {
-        if generation.is_some_and(|generation| generation != self.generation) {
+    fn finish_passphrase_operation(&self, generation: u64) -> Result<(), ApiError> {
+        if generation != self.generation {
             return Err(ApiError::stable(ErrorCode::VaultLocked));
         }
         Ok(())
+    }
+}
+
+// Staging and persistence both hold the session mutex, so only one guard is live.
+struct PendingWrite<'a>(&'a AtomicBool);
+
+impl<'a> PendingWrite<'a> {
+    fn begin(marker: &'a AtomicBool) -> Self {
+        marker.store(true, Ordering::Release);
+        Self(marker)
+    }
+}
+
+impl Drop for PendingWrite<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 

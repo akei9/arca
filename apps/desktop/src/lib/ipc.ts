@@ -46,6 +46,7 @@ export type ErrorCode =
   | 'io_error'
   | 'serialization_error'
   | 'vault_locked'
+  | 'vault_created_but_not_opened'
   | 'not_found'
   | 'invalid_input'
   | 'capability_denied'
