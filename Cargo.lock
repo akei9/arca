@@ -93,6 +93,9 @@ dependencies = [
 name = "arca-desktop"
 version = "0.1.0"
 dependencies = [
+ "block2",
+ "objc2",
+ "objc2-app-kit",
  "serde",
  "serde_json",
  "tauri",
@@ -4160,6 +4163,7 @@ name = "vault-api"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

@@ -2,6 +2,7 @@ import type { CreateEntryDto, EntryDto, RecentVault } from '../ipc';
 
 export const vaultState = $state({
   locked: true,
+  sessionGeneration: 0,
   entries: [] as EntryDto[],
   selectedEntry: null as EntryDto | null,
   entryDraft: null as Partial<CreateEntryDto> | null,

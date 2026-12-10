@@ -82,6 +82,12 @@ pub fn lock_vault(state: State<'_, AppState>) -> Result<(), ArcaError> {
 }
 
 #[tauri::command]
+/// Reads native lock state without recording activity.
+pub fn is_vault_locked(state: State<'_, AppState>) -> Result<bool, ArcaError> {
+    state.session().is_locked().map_err(Into::into)
+}
+
+#[tauri::command]
 /// Creates a new empty vault and opens it as the active session.
 pub fn create_vault(
     path: String,
@@ -267,10 +273,12 @@ pub fn update_settings(settings: Settings, state: State<'_, AppState>) -> Result
 /// Applies settings to state and persists any revision-retention changes atomically.
 fn update_settings_in_state(mut settings: Settings, state: &AppState) -> Result<(), ArcaError> {
     settings.entry_revision_limit = settings.entry_revision_limit.min(MAX_ENTRY_REVISION_LIMIT);
-    state
-        .session()
-        .trim_revisions_if_unlocked(settings.entry_revision_limit)?;
-    *state.settings()? = settings;
+    let mut current = state.settings()?;
+    state.session().apply_settings(
+        settings.entry_revision_limit,
+        settings.auto_lock_timeout_minutes,
+    )?;
+    *current = settings;
     Ok(())
 }
 

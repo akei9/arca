@@ -515,6 +515,7 @@
   }
 
   function applyUnlockedState(name: string, path: string, entries: EntryDto[], modifiedAt: string) {
+    vaultState.sessionGeneration += 1;
     vaultState.locked = false;
     vaultState.entries = entries;
     vaultState.selectedEntry = null;

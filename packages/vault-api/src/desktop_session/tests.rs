@@ -6,6 +6,103 @@ use super::*;
 use crate::{generate_secret, GeneratorParams};
 
 #[test]
+fn vault_reads_never_advance_the_activity_clock_and_expired_access_locks() {
+    let (_directory, session) = inactivity_fixture();
+    let last_native_activity = session
+        .state()
+        .unwrap()
+        .vault
+        .as_ref()
+        .unwrap()
+        .last_native_activity;
+    for _ in 0..3 {
+        assert!(!session.is_locked().expect("read lock status"));
+        session.list_entries().expect("read entries");
+        session.search_entries("fixture").expect("search entries");
+    }
+    let mut state = session.state().expect("read state");
+    assert_eq!(
+        state.vault.as_ref().unwrap().last_native_activity,
+        last_native_activity
+    );
+    // Let the next vault operation observe an elapsed deadline without real sleeping.
+    state.inactivity_timeout = Some(Duration::ZERO);
+    drop(state);
+
+    let error = session
+        .list_entries()
+        .expect_err("expired vault must reject IPC reads");
+    assert_eq!(vault_error(error).code, ErrorCode::VaultLocked);
+    assert!(session.is_locked().expect("read lock status"));
+    assert!(session
+        .take_inactivity_lock_notification()
+        .expect("take notification"));
+    assert!(!session
+        .take_inactivity_lock_notification()
+        .expect("already reported"));
+}
+
+#[test]
+fn only_timely_native_input_extends_the_deadline() {
+    let (_directory, session) = inactivity_fixture();
+    let mut state = session.state().expect("read state");
+    let start = state.vault.as_ref().unwrap().last_native_activity;
+    let timeout = Duration::from_secs(DEFAULT_AUTO_LOCK_TIMEOUT_MINUTES * 60);
+    let input = start + Duration::from_secs(5);
+    state.record_native_activity(input);
+    state.expire_inactivity(start + timeout);
+    assert!(state.vault.is_some());
+    state.record_native_activity(input + timeout);
+    assert!(state.vault.is_none());
+    assert!(state.inactivity_lock_pending);
+}
+
+#[test]
+fn disabled_inactivity_leaves_the_vault_open_and_rejects_invalid_timeouts() {
+    let (_directory, session) = inactivity_fixture();
+    session
+        .apply_settings(DEFAULT_ENTRY_REVISION_LIMIT, None)
+        .expect("disable timer");
+    for timeout in [0, 241, u64::MAX] {
+        let error = session
+            .apply_settings(DEFAULT_ENTRY_REVISION_LIMIT, Some(timeout))
+            .expect_err("invalid timer");
+        assert_eq!(vault_error(error).code, ErrorCode::InvalidInput);
+    }
+    let mut state = session.state().expect("read state");
+    let last_native_activity = state.vault.as_ref().unwrap().last_native_activity;
+    state.expire_inactivity(last_native_activity + Duration::from_secs(86_400));
+    assert!(state.vault.is_some());
+    assert!(!state.inactivity_lock_pending);
+}
+
+#[test]
+fn shortening_the_timeout_does_not_restart_the_activity_clock() {
+    let (_directory, session) = inactivity_fixture();
+    let mut state = session.state().expect("read state");
+    let start = state.vault.as_ref().unwrap().last_native_activity;
+    state.set_inactivity_timeout(
+        Some(Duration::from_secs(60)),
+        start + Duration::from_secs(60),
+    );
+    assert!(state.vault.is_none());
+    assert!(state.inactivity_lock_pending);
+}
+
+fn inactivity_fixture() -> (tempfile::TempDir, DesktopVaultSession) {
+    let directory = tempfile::tempdir().expect("create fixture directory");
+    let session = DesktopVaultSession::default();
+    session
+        .create(
+            directory.path().join("vault.kdbx"),
+            fixture_passphrase(),
+            "Inactivity fixture",
+        )
+        .expect("create fixture");
+    (directory, session)
+}
+
+#[test]
 fn unlock_moves_the_passphrase_and_failed_open_preserves_the_active_vault() {
     let directory = tempfile::tempdir().expect("create fixture directory");
     let path = directory.path().join("vault.kdbx");
@@ -20,7 +117,7 @@ fn unlock_moves_the_passphrase_and_failed_open_preserves_the_active_vault() {
         .unlock(path.clone(), fixture_passphrase())
         .expect_err("reject wrong passphrase");
     assert_eq!(vault_error(error).code, ErrorCode::InvalidPassword);
-    assert!(session.state().expect("read state").is_none());
+    assert!(session.state().expect("read state").vault.is_none());
 
     let buffer = passphrase.expose_secret().as_ptr();
     session
@@ -31,7 +128,7 @@ fn unlock_moves_the_passphrase_and_failed_open_preserves_the_active_vault() {
         .expect_err("reject missing vault");
     assert_eq!(vault_error(error).code, ErrorCode::FileNotFound);
     let state = session.state().expect("read state");
-    let vault = state.as_ref().expect("retain authenticated session");
+    let vault = state.vault.as_ref().expect("retain authenticated session");
     assert_eq!(vault.path, path);
     assert!(std::ptr::eq(
         vault.passphrase.expose_secret().as_ptr(),
@@ -41,7 +138,7 @@ fn unlock_moves_the_passphrase_and_failed_open_preserves_the_active_vault() {
     drop(state);
 
     session.lock().expect("lock active session");
-    assert!(session.state().expect("read state").is_none());
+    assert!(session.state().expect("read state").vault.is_none());
     assert_eq!(
         vault_error(session.current_path().expect_err("require unlock")).code,
         ErrorCode::VaultLocked
