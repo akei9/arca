@@ -22,6 +22,8 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::Zeroizing;
 
+pub mod desktop_session;
+mod entry_mapping;
 mod generator;
 pub mod mobile_session;
 
