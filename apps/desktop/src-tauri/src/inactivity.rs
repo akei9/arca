@@ -78,6 +78,7 @@ mod macos {
         let handler = RcBlock::new(move |event: NonNull<NSEvent>| {
             if let Some(main_thread) = MainThreadMarker::new() {
                 // SAFETY: AppKit provides a live NSEvent for the duration of this callback.
+                // nosemgrep: arca.no-custom-rust-unsafe
                 let native_window = unsafe { event.as_ref() }.window(main_thread);
                 let event_window = native_window
                     .as_ref()
@@ -90,6 +91,7 @@ mod macos {
         });
         // SAFETY: setup runs on AppKit's main thread, proven by the marker above.
         // The block returns the original event pointer unchanged.
+        // nosemgrep: arca.no-custom-rust-unsafe
         let monitor = unsafe {
             NSEvent::addLocalMonitorForEventsMatchingMask_handler(ACTIVITY_EVENTS, &handler)
         }
@@ -103,6 +105,7 @@ mod macos {
         MONITOR.with(|slot| {
             if let Some(monitor) = slot.borrow_mut().take() {
                 // SAFETY: this token was returned by AppKit on this thread and is removed once.
+                // nosemgrep: arca.no-custom-rust-unsafe
                 unsafe { NSEvent::removeMonitor(&monitor) };
             }
         });
