@@ -4,17 +4,13 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use tauri::{AppHandle, State};
+use vault_api::desktop_session::MAX_ENTRY_REVISION_LIMIT;
 use vault_api::{
     ClientKind, CreateEntryRequest as CreateEntryDto, EntryMutation as UpdateEntryDto,
     EntryView as EntryDto, GeneratedSecret as GeneratedPassword,
     GeneratorParams as GeneratorConfigDto, RevealedSecret, RevisionView as RevisionDto,
     SecretString, VaultSummary as VaultInfo,
 };
-use vault_core::entry as core_entry;
-use vault_core::types::EntryRevision;
-use vault_core::vault as core_vault;
-use vault_core::{VaultEntry, VaultMeta};
-use zeroize::Zeroizing;
 
 use crate::error::ArcaError;
 use crate::preferences::{
@@ -64,30 +60,25 @@ pub fn unlock_vault(
     password: String,
     state: State<'_, AppState>,
 ) -> Result<VaultInfo, ArcaError> {
-    let password = Zeroizing::new(password);
+    let password = SecretString::new(password);
     unlock_vault_in_state(path, password, state.inner())
 }
 
 fn unlock_vault_in_state(
     path: String,
-    password: Zeroizing<String>,
+    password: SecretString,
     state: &AppState,
 ) -> Result<VaultInfo, ArcaError> {
-    let vault_path = PathBuf::from(&path);
-    let (meta, entries, snapshot) = core_vault::open_vault_with_snapshot(&vault_path, &password)?;
-    let info = vault_info(&vault_path, &meta, entries.len());
-    let mut session = state.session()?;
-    session.unlock(vault_path, password, meta, entries);
-
-    session.file_snapshot = Some(snapshot);
-    Ok(info)
+    state
+        .session()
+        .unlock(PathBuf::from(path), password)
+        .map_err(Into::into)
 }
 
 #[tauri::command]
 /// Clears the in-memory vault session and any stored master password.
 pub fn lock_vault(state: State<'_, AppState>) -> Result<(), ArcaError> {
-    state.session()?.lock();
-    Ok(())
+    state.session().lock().map_err(Into::into)
 }
 
 #[tauri::command]
@@ -98,43 +89,23 @@ pub fn create_vault(
     name: String,
     state: State<'_, AppState>,
 ) -> Result<(), ArcaError> {
-    let vault_path = PathBuf::from(path);
-    let (meta, snapshot) = core_vault::create_vault_with_snapshot(&vault_path, &password, &name)?;
-    let mut session = state.session()?;
-    session.unlock(vault_path, Zeroizing::new(password), meta, Vec::new());
-    session.file_snapshot = Some(snapshot);
-
-    Ok(())
+    let password = SecretString::new(password);
+    state
+        .session()
+        .create(PathBuf::from(path), password, &name)
+        .map_err(Into::into)
 }
 
 #[tauri::command]
 /// Returns metadata-only entry views for the unlocked vault.
 pub fn list_entries(state: State<'_, AppState>) -> Result<Vec<EntryDto>, ArcaError> {
-    let mut session = state.session()?;
-    ensure_unlocked(&session)?;
-    session.touch();
-
-    Ok(session.entries.iter().map(entry_metadata_dto).collect())
+    state.session().list_entries().map_err(Into::into)
 }
 
 #[tauri::command]
 /// Returns one metadata-only entry view by id.
 pub fn get_entry(id: String, state: State<'_, AppState>) -> Result<EntryDto, ArcaError> {
-    get_entry_in_state(&id, state.inner())
-}
-
-/// Looks up a metadata-only entry view in application state.
-fn get_entry_in_state(id: &str, state: &AppState) -> Result<EntryDto, ArcaError> {
-    let mut session = state.session()?;
-    ensure_unlocked(&session)?;
-    session.touch();
-
-    session
-        .entries
-        .iter()
-        .find(|entry| entry.id == id)
-        .map(entry_metadata_dto)
-        .ok_or_else(|| ArcaError::not_found("Entry"))
+    state.session().get_entry(&id).map_err(Into::into)
 }
 
 #[tauri::command]
@@ -143,21 +114,10 @@ pub fn reveal_entry_password(
     id: String,
     state: State<'_, AppState>,
 ) -> Result<RevealedSecret, ArcaError> {
-    reveal_entry_password_in_state(&id, state.inner()).map(RevealedSecret::from)
-}
-
-/// Loads an entry password from the unlocked session without logging it.
-fn reveal_entry_password_in_state(id: &str, state: &AppState) -> Result<SecretString, ArcaError> {
-    let mut session = state.session()?;
-    ensure_unlocked(&session)?;
-    session.touch();
-
-    session
-        .entries
-        .iter()
-        .find(|entry| entry.id == id)
-        .map(|entry| SecretString::new(entry.password.clone()))
-        .ok_or_else(|| ArcaError::not_found("Entry"))
+    state
+        .session()
+        .reveal_entry_password(&id)
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -166,38 +126,7 @@ pub fn get_entry_revisions(
     id: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<RevisionDto>, ArcaError> {
-    get_entry_revisions_in_state(&id, state.inner())
-}
-
-/// Builds revision views and marks whether each revision changed the password.
-fn get_entry_revisions_in_state(id: &str, state: &AppState) -> Result<Vec<RevisionDto>, ArcaError> {
-    let mut session = state.session()?;
-    ensure_unlocked(&session)?;
-    session.touch();
-
-    session
-        .entries
-        .iter()
-        .find(|entry| entry.id == id)
-        .map(|entry| {
-            entry
-                .revisions
-                .iter()
-                .enumerate()
-                .map(|(index, revision)| {
-                    let newer_password = if index == 0 {
-                        entry.password.as_str()
-                    } else {
-                        entry.revisions[index - 1].password.as_str()
-                    };
-                    revision_dto_from_revision(
-                        revision,
-                        revision.password.as_str() != newer_password,
-                    )
-                })
-                .collect()
-        })
-        .ok_or_else(|| ArcaError::not_found("Entry"))
+    state.session().get_entry_revisions(&id).map_err(Into::into)
 }
 
 #[tauri::command]
@@ -207,30 +136,10 @@ pub fn reveal_entry_revision_password(
     index: usize,
     state: State<'_, AppState>,
 ) -> Result<RevealedSecret, ArcaError> {
-    reveal_entry_revision_password_in_state(&id, index, state.inner()).map(RevealedSecret::from)
-}
-
-/// Loads one revision password from the unlocked session without logging it.
-fn reveal_entry_revision_password_in_state(
-    id: &str,
-    index: usize,
-    state: &AppState,
-) -> Result<SecretString, ArcaError> {
-    let mut session = state.session()?;
-    ensure_unlocked(&session)?;
-    session.touch();
-
-    let entry = session
-        .entries
-        .iter()
-        .find(|entry| entry.id == id)
-        .ok_or_else(|| ArcaError::not_found("Entry"))?;
-
-    entry
-        .revisions
-        .get(index)
-        .map(|revision| SecretString::new(revision.password.clone()))
-        .ok_or_else(|| ArcaError::not_found("Revision"))
+    state
+        .session()
+        .reveal_entry_revision_password(&id, index)
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -239,22 +148,7 @@ pub fn create_entry(
     data: CreateEntryDto,
     state: State<'_, AppState>,
 ) -> Result<EntryDto, ArcaError> {
-    let mut session = state.session()?;
-    ensure_unlocked(&session)?;
-    validate_entry_password(data.password.expose_secret())?;
-
-    let mut entry =
-        core_entry::create_entry(&data.title, &data.username, data.password.expose_secret());
-    entry.collection = data.collection;
-    entry.url = data.url;
-    entry.notes = data.notes;
-    entry.tags = data.tags;
-    let dto = entry_metadata_dto(&entry);
-    let mut entries = stage_entries(&session);
-    entries.push(entry);
-    persist_entries(&mut session, entries)?;
-
-    Ok(dto)
+    state.session().create_entry(data).map_err(Into::into)
 }
 
 #[tauri::command]
@@ -265,39 +159,16 @@ pub fn update_entry(
     state: State<'_, AppState>,
 ) -> Result<EntryDto, ArcaError> {
     let revision_limit = state.settings()?.entry_revision_limit;
-    let mut session = state.session()?;
-    ensure_unlocked(&session)?;
-    validate_optional_entry_password(data.password.as_ref().map(SecretString::expose_secret))?;
-
-    let mut entries = stage_entries(&session);
-    let entry = entries
-        .iter_mut()
-        .find(|entry| entry.id == id)
-        .ok_or_else(|| ArcaError::not_found("Entry"))?;
-    core_entry::update_entry_with_revision_limit(entry, entry_patch_from_dto(data), revision_limit);
-    let dto = entry_metadata_dto(entry);
-    persist_entries(&mut session, entries)?;
-
-    Ok(dto)
+    state
+        .session()
+        .update_entry(&id, data, revision_limit)
+        .map_err(Into::into)
 }
 
 #[tauri::command]
 /// Deletes one entry from the active vault and persists the change.
 pub fn delete_entry(id: String, state: State<'_, AppState>) -> Result<(), ArcaError> {
-    let mut session = state.session()?;
-    ensure_unlocked(&session)?;
-
-    let mut entries = stage_entries(&session);
-    let original_len = entries.len();
-    entries.retain(|entry| entry.id != id);
-
-    if entries.len() == original_len {
-        return Err(ArcaError::not_found("Entry"));
-    }
-
-    persist_entries(&mut session, entries)?;
-
-    Ok(())
+    state.session().delete_entry(&id).map_err(Into::into)
 }
 
 #[tauri::command]
@@ -306,21 +177,13 @@ pub fn search_entries(
     query: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<EntryDto>, ArcaError> {
-    let mut session = state.session()?;
-    ensure_unlocked(&session)?;
-    session.touch();
-
-    Ok(core_entry::search_entries(&session.entries, &query)
-        .into_iter()
-        .map(entry_metadata_dto)
-        .collect())
+    state.session().search_entries(&query).map_err(Into::into)
 }
 
 #[tauri::command]
 /// Generates a password from public generator parameters.
 pub fn generate_password(config: GeneratorConfigDto) -> Result<GeneratedPassword, ArcaError> {
-    vault_api::generate_secret(ClientKind::DesktopApp, config)
-        .map_err(|error| ArcaError::new(error.code.to_string(), error.message))
+    vault_api::generate_secret(ClientKind::DesktopApp, config).map_err(Into::into)
 }
 
 #[tauri::command]
@@ -374,12 +237,7 @@ fn remember_current_vault_in_state(
     preferences: &PreferencesState,
 ) -> Result<RecentVaultDto, ArcaError> {
     let _operation = preferences.operation()?;
-    let vault_path = {
-        let session = state.session()?;
-        ensure_unlocked(&session)?;
-        session.vault_path.clone().ok_or_else(ArcaError::locked)?
-    };
-
+    let vault_path = state.session().current_path()?;
     persist_recent_vault(preferences_path, &vault_path)
 }
 
@@ -408,154 +266,12 @@ pub fn update_settings(settings: Settings, state: State<'_, AppState>) -> Result
 
 /// Applies settings to state and persists any revision-retention changes atomically.
 fn update_settings_in_state(mut settings: Settings, state: &AppState) -> Result<(), ArcaError> {
-    settings.entry_revision_limit = settings
-        .entry_revision_limit
-        .min(core_entry::MAX_ENTRY_REVISION_LIMIT);
-
-    {
-        let mut session = state.session()?;
-        if ensure_unlocked(&session).is_ok() {
-            let mut staged_entries = stage_entries(&session);
-            let mut trimmed = false;
-
-            for entry in staged_entries.iter_mut() {
-                trimmed |= core_entry::trim_entry_revisions(entry, settings.entry_revision_limit);
-            }
-
-            if trimmed {
-                persist_entries(&mut session, staged_entries)?;
-            }
-        }
-    }
-
+    settings.entry_revision_limit = settings.entry_revision_limit.min(MAX_ENTRY_REVISION_LIMIT);
+    state
+        .session()
+        .trim_revisions_if_unlocked(settings.entry_revision_limit)?;
     *state.settings()? = settings;
     Ok(())
-}
-
-/// Converts a core entry into the metadata-only public entry contract.
-fn entry_metadata_dto(entry: &VaultEntry) -> EntryDto {
-    EntryDto {
-        id: entry.id.clone(),
-        title: entry.title.clone(),
-        username: entry.username.clone(),
-        collection: entry.collection.clone(),
-        url: entry.url.clone(),
-        notes: entry.notes.clone(),
-        tags: entry.tags.clone(),
-        created_at: entry.created_at.clone(),
-        updated_at: entry.updated_at.clone(),
-        revision_count: entry.revisions.len(),
-    }
-}
-
-/// Converts a core revision into the metadata-only public revision contract.
-fn revision_dto_from_revision(revision: &EntryRevision, password_changed: bool) -> RevisionDto {
-    RevisionDto {
-        captured_at: revision.captured_at.clone(),
-        updated_at: revision.updated_at.clone(),
-        title: revision.title.clone(),
-        username: revision.username.clone(),
-        collection: revision.collection.clone(),
-        url: revision.url.clone(),
-        notes: revision.notes.clone(),
-        tags: revision.tags.clone(),
-        password_changed,
-    }
-}
-
-/// Converts a public entry mutation into the core patch model.
-fn entry_patch_from_dto(value: UpdateEntryDto) -> core_entry::EntryPatch {
-    core_entry::EntryPatch {
-        title: value.title,
-        username: value.username,
-        password: value.password.map(SecretString::into_inner),
-        collection: value.collection,
-        url: value.url,
-        notes: value.notes,
-        tags: value.tags,
-    }
-}
-
-/// Ensures a command is operating on an unlocked session.
-fn ensure_unlocked(session: &crate::state::SessionState) -> Result<(), ArcaError> {
-    if session.meta.is_some() && session.vault_path.is_some() && session.master_password.is_some() {
-        Ok(())
-    } else {
-        Err(ArcaError::locked())
-    }
-}
-
-/// Validates an optional replacement entry password.
-fn validate_optional_entry_password(password: Option<&str>) -> Result<(), ArcaError> {
-    if let Some(password) = password {
-        validate_entry_password(password)?;
-    }
-
-    Ok(())
-}
-
-/// Rejects empty entry passwords at the desktop command boundary.
-fn validate_entry_password(password: &str) -> Result<(), ArcaError> {
-    if password.is_empty() {
-        Err(ArcaError::invalid_input(
-            "Entry passwords cannot be empty; passwordless entries are unsupported",
-        ))
-    } else {
-        Ok(())
-    }
-}
-
-/// Copy the entries briefly so a rejected save leaves the open session unchanged.
-fn stage_entries(session: &crate::state::SessionState) -> Zeroizing<Vec<VaultEntry>> {
-    Zeroizing::new(session.entries.clone())
-}
-
-/// Publish entries only after the save returns a verified snapshot.
-fn persist_entries(
-    session: &mut crate::state::SessionState,
-    mut entries: Zeroizing<Vec<VaultEntry>>,
-) -> Result<(), ArcaError> {
-    let path = session
-        .vault_path
-        .as_deref()
-        .ok_or_else(ArcaError::locked)?;
-    let meta = session.meta.as_ref().ok_or_else(ArcaError::locked)?;
-    let password = session
-        .master_password
-        .as_ref()
-        .ok_or_else(ArcaError::locked)?;
-
-    let previous = session
-        .file_snapshot
-        .as_ref()
-        .ok_or_else(|| ArcaError::new("save_failed", "Reopen the vault before saving again."))?;
-    match core_vault::save_vault_if_unchanged(path, previous, password.as_str(), meta, &entries) {
-        Ok(snapshot) => {
-            session.file_snapshot = Some(snapshot);
-            session.entries = std::mem::take(entries.as_mut());
-            session.touch();
-        }
-        Err(
-            error @ (vault_core::VaultError::SaveCommitUncertain
-            | vault_core::VaultError::ExternalFileChanged),
-        ) => {
-            session.file_snapshot = None;
-            return Err(error.into());
-        }
-        Err(error) => return Err(error.into()),
-    }
-
-    Ok(())
-}
-
-/// Builds the public vault summary returned to the frontend.
-fn vault_info(path: &Path, meta: &VaultMeta, entry_count: usize) -> VaultInfo {
-    VaultInfo::new(
-        meta.name.clone(),
-        path.display().to_string(),
-        entry_count,
-        meta.modified_at.clone(),
-    )
 }
 
 /// Expands and ranks path suggestions from a partial user input.
@@ -731,297 +447,56 @@ fn home_dir() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        entry_metadata_dto, entry_patch_from_dto, generate_password, get_entry_in_state,
-        get_entry_revisions_in_state, inspect_vault_path_for, remember_current_vault_in_state,
-        reveal_entry_password_in_state, reveal_entry_revision_password_in_state,
-        revision_dto_from_revision, suggest_paths_for, unlock_vault_in_state,
-        update_settings_in_state, validate_entry_password, validate_optional_entry_password,
-        CreateEntryDto, GeneratorConfigDto, PathInspectionKind, UpdateEntryDto,
-    };
-    use crate::error::ArcaError;
-    use crate::preferences::PreferencesState;
-    use crate::state::{AppState, Settings};
-    use std::fs;
-    use std::path::PathBuf;
+    use super::*;
+    use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
-    use vault_api::SecretString;
-    use vault_core::entry::{create_entry, update_entry};
-    use vault_core::entry::{EntryPatch, DEFAULT_ENTRY_REVISION_LIMIT};
-    use vault_core::types::VaultMeta;
-    use vault_core::vault as core_vault;
-    use zeroize::Zeroizing;
 
     #[test]
-    fn desktop_unlock_rejects_an_incorrect_passphrase_without_retaining_a_session() {
+    fn desktop_unlock_preserves_the_summary_and_existing_ipc_errors() {
         let state = AppState::default();
         let directory = unique_temp_dir();
-        let vault_path = directory.join("fixture.arca");
-        let passphrase = synthetic_unlock_passphrase();
-        core_vault::create_vault(&vault_path, &passphrase, "Unlock fixture")
+        let path = directory.join("fixture.arca");
+        let path_arg = path.display().to_string();
+        let password = synthetic_password();
+        state
+            .session()
+            .create(path.clone(), password.clone(), "Unlock fixture")
             .expect("create synthetic vault");
+        state.session().lock().expect("lock fixture");
 
-        let error = unlock_vault_in_state(
-            vault_path.display().to_string(),
-            synthetic_unlock_passphrase(),
-            &state,
-        )
-        .expect_err("wrong passphrase must fail");
+        let wrong = unlock_vault_in_state(path_arg.clone(), synthetic_password(), &state)
+            .expect_err("wrong passphrase must fail");
+        assert_eq!(
+            serde_json::to_value(wrong).expect("serialize IPC error"),
+            json!({"code": "invalid_password", "message": "Invalid password"})
+        );
+        assert!(state.session().current_path().is_err());
 
-        assert_eq!(error.code, "invalid_password");
-        let session = state.session().expect("read vault session");
-        assert!(session.master_password.is_none());
-        assert!(session.vault_path.is_none());
-        assert!(session.meta.is_none());
-        assert!(session.last_active.is_none());
-        assert!(session.entries.is_empty());
-
-        fs::remove_dir_all(directory).expect("remove unlock fixture");
-    }
-
-    #[test]
-    fn desktop_unlock_moves_the_passphrase_and_preserves_it_when_another_vault_cannot_open() {
-        let state = AppState::default();
-        let directory = unique_temp_dir();
-        let vault_path = directory.join("fixture.arca");
-        let passphrase = synthetic_unlock_passphrase();
-        core_vault::create_vault(&vault_path, &passphrase, "Unlock fixture")
-            .expect("create synthetic vault");
-        let original_buffer = passphrase.as_ptr();
-
-        unlock_vault_in_state(vault_path.display().to_string(), passphrase, &state)
-            .expect("open synthetic vault");
-        let original_activity = state.session().expect("read activity").last_active;
-        assert!(original_activity.is_some());
-
-        let missing_path = directory.join("missing.arca");
-        let error = unlock_vault_in_state(
-            missing_path.display().to_string(),
-            synthetic_unlock_passphrase(),
-            &state,
-        )
-        .expect_err("a missing vault must fail");
-
-        assert_eq!(error.code, "file_not_found");
-        let session = state.session().expect("read vault session");
-        assert_eq!(session.vault_path.as_deref(), Some(vault_path.as_path()));
-        assert_eq!(session.last_active, original_activity);
-        let retained_passphrase = session
-            .master_password
-            .as_ref()
-            .expect("retain original passphrase");
-        // Compare allocation identity without reading the passphrase bytes.
-        assert!(std::ptr::eq(retained_passphrase.as_ptr(), original_buffer));
-
-        fs::remove_dir_all(directory).expect("remove unlock fixture");
-    }
-
-    fn synthetic_unlock_passphrase() -> Zeroizing<String> {
-        Zeroizing::new(
-            generate_password(GeneratorConfigDto::default())
-                .expect("generate synthetic passphrase")
-                .expose_secret()
-                .to_owned(),
-        )
-    }
-
-    #[test]
-    fn entry_dto_masks_password_for_list_views() {
-        let credential = test_credential("current");
-        let previous_credential = test_credential("previous");
-        let mut entry = create_entry("GitHub", "arca", &credential);
-        entry.revisions.push(vault_core::types::EntryRevision {
-            captured_at: "2026-06-11T00:00:00+00:00".to_string(),
-            title: "GitHub".to_string(),
-            username: "arca".to_string(),
-            password: previous_credential,
-            collection: None,
-            url: None,
-            notes: None,
-            tags: Vec::new(),
-            updated_at: "2026-06-11T00:00:00+00:00".to_string(),
-        });
-
-        let masked = entry_metadata_dto(&entry);
-        let json = serde_json::to_string(&masked).expect("entry dto should serialize");
-
-        assert!(!json.contains("\"password\""));
-        assert!(!json.contains(credential.as_str()));
-        assert_eq!(masked.revision_count, 1);
-    }
-
-    #[test]
-    fn entry_metadata_dto_never_serializes_password() {
-        let credential = test_credential("current");
-        let entry = create_entry("GitHub", "arca", &credential);
-
-        let dto = entry_metadata_dto(&entry);
-        let json = serde_json::to_string(&dto).expect("entry dto should serialize");
-
-        assert!(!json.contains("\"password\""));
-        assert!(!json.contains(credential.as_str()));
-    }
-
-    #[test]
-    fn get_entry_returns_metadata_without_password() {
-        let state = AppState::default();
-        let credential = test_credential("current");
-        let entry = create_entry("GitHub", "arca", &credential);
-        let entry_id = entry.id.clone();
-        unlock_with_entry(&state, entry);
-
-        let dto = get_entry_in_state(&entry_id, &state)
-            .expect("entry metadata should be returned for an unlocked entry");
-
-        let json = serde_json::to_string(&dto).expect("entry dto should serialize");
-        assert!(!json.contains("\"password\""));
-        assert!(!json.contains(credential.as_str()));
-    }
-
-    #[test]
-    fn reveal_entry_password_returns_plaintext_for_unlocked_entry() {
-        let state = AppState::default();
-        let credential = test_credential("current");
-        let entry = create_entry("GitHub", "arca", &credential);
-        let entry_id = entry.id.clone();
-        unlock_with_entry(&state, entry);
-
-        let password = reveal_entry_password_in_state(&entry_id, &state)
-            .expect("entry password should be revealed for an unlocked entry");
-
-        assert_eq!(password.expose_secret(), credential);
-    }
-
-    #[test]
-    fn reveal_entry_password_rejects_missing_entry() {
-        let state = AppState::default();
-        unlock_with_entry(
-            &state,
-            create_entry("GitHub", "arca", &test_credential("current")),
+        let summary =
+            unlock_vault_in_state(path_arg.clone(), password, &state).expect("open fixture");
+        let modified_at = summary.modified_at.clone();
+        assert_eq!(
+            serde_json::to_value(summary).expect("serialize IPC summary"),
+            json!({"name": "Unlock fixture", "path": path_arg, "entryCount": 0, "modifiedAt": modified_at})
         );
 
-        let error = expect_error(
-            reveal_entry_password_in_state("missing", &state),
-            "a missing entry should not reveal a password",
+        let missing = directory.join("missing.arca");
+        let error =
+            unlock_vault_in_state(missing.display().to_string(), synthetic_password(), &state)
+                .expect_err("missing vault must fail");
+        assert_eq!(
+            serde_json::to_value(error).expect("serialize IPC error"),
+            json!({"code": "file_not_found", "message": "Vault file not found"})
         );
-
-        assert_eq!(error.code, "not_found");
-    }
-
-    #[test]
-    fn get_entry_revisions_returns_metadata_for_unlocked_entry() {
-        let state = AppState::default();
-        let entry = create_entry_with_revisions(3);
-        let entry_id = entry.id.clone();
-        let expected_titles: Vec<String> = entry
-            .revisions
-            .iter()
-            .map(|revision| revision.title.clone())
-            .collect();
-        unlock_with_entry(&state, entry);
-
-        let revisions = get_entry_revisions_in_state(&entry_id, &state)
-            .expect("revisions should be returned for an unlocked entry");
-
-        assert_eq!(revisions.len(), 3);
-        let titles: Vec<String> = revisions
-            .iter()
-            .map(|revision| revision.title.clone())
-            .collect();
-        assert_eq!(titles, expected_titles);
-    }
-
-    #[test]
-    fn get_entry_revisions_flags_password_changes() {
-        let state = AppState::default();
-        let mut entry = create_entry("GitHub", "arca", &test_credential("current"));
-        update_entry(
-            &mut entry,
-            EntryPatch {
-                password: Some(test_credential("rotated")),
-                ..EntryPatch::default()
-            },
+        assert_eq!(
+            state
+                .session()
+                .current_path()
+                .expect("keep previous session"),
+            path
         );
-        update_entry(
-            &mut entry,
-            EntryPatch {
-                title: Some("GitHub Enterprise".to_string()),
-                ..EntryPatch::default()
-            },
-        );
-        let entry_id = entry.id.clone();
-        unlock_with_entry(&state, entry);
-
-        let revisions = get_entry_revisions_in_state(&entry_id, &state)
-            .expect("revisions should be returned for an unlocked entry");
-
-        assert_eq!(revisions.len(), 2);
-        assert!(!revisions[0].password_changed);
-        assert!(revisions[1].password_changed);
-    }
-
-    #[test]
-    fn revision_dto_serialization_excludes_password() {
-        let entry = create_entry_with_revisions(1);
-        let revision = &entry.revisions[0];
-        let dto = revision_dto_from_revision(revision, true);
-
-        let json = serde_json::to_string(&dto).expect("revision dto should serialize");
-
-        assert!(!json.contains("\"password\""));
-        assert!(!json.contains(revision.password.as_str()));
-    }
-
-    #[test]
-    fn reveal_entry_revision_password_returns_plaintext_for_unlocked_entry() {
-        let state = AppState::default();
-        let entry = create_entry_with_revisions(3);
-        let entry_id = entry.id.clone();
-        let expected = entry.revisions[0].password.clone();
-        unlock_with_entry(&state, entry);
-
-        let password = reveal_entry_revision_password_in_state(&entry_id, 0, &state)
-            .expect("revision password should be revealed for an unlocked entry");
-
-        assert_eq!(password.expose_secret(), expected);
-    }
-
-    #[test]
-    fn reveal_entry_revision_password_rejects_out_of_range_index() {
-        let state = AppState::default();
-        let entry = create_entry_with_revisions(2);
-        let entry_id = entry.id.clone();
-        unlock_with_entry(&state, entry);
-
-        let error = expect_error(
-            reveal_entry_revision_password_in_state(&entry_id, 99, &state),
-            "an out-of-range revision index should error",
-        );
-
-        assert_eq!(error.code, "not_found");
-    }
-
-    #[test]
-    fn revision_commands_require_unlocked_vault() {
-        let state = AppState::default();
-
-        let current_reveal_error = expect_error(
-            reveal_entry_password_in_state("missing", &state),
-            "a locked vault should not reveal an entry password",
-        );
-        let list_error = expect_error(
-            get_entry_revisions_in_state("missing", &state),
-            "a locked vault should not return revisions",
-        );
-        let reveal_error = expect_error(
-            reveal_entry_revision_password_in_state("missing", 0, &state),
-            "a locked vault should not reveal a revision password",
-        );
-
-        assert_eq!(current_reveal_error.code, "vault_locked");
-        assert_eq!(list_error.code, "vault_locked");
-        assert_eq!(reveal_error.code, "vault_locked");
+        fs::remove_dir_all(directory).expect("remove fixture");
     }
 
     #[test]
@@ -1045,17 +520,10 @@ mod tests {
         let root = unique_temp_dir();
         let vault_path = root.join("primary.arca");
         let preferences_path = root.join("config").join("preferences.json");
-        fs::create_dir_all(&root).expect("create fixture root");
-        fs::write(&vault_path, b"synthetic encrypted vault").expect("create vault fixture");
         state
             .session()
-            .expect("session lock should be available")
-            .unlock(
-                vault_path.clone(),
-                Zeroizing::new(test_credential("vault")),
-                test_meta(),
-                Vec::new(),
-            );
+            .create(vault_path.clone(), synthetic_password(), "Recent fixture")
+            .expect("create authenticated vault");
 
         remember_current_vault_in_state(&preferences_path, &state, &preferences)
             .expect("an unlocked session should persist its locator");
@@ -1104,7 +572,7 @@ mod tests {
         let json = serde_json::json!({
             "title": "GitHub",
             "username": "arca",
-            "password": test_credential("current"),
+            "password": synthetic_password().expose_secret(),
         })
         .to_string();
         let dto: CreateEntryDto =
@@ -1115,61 +583,13 @@ mod tests {
     }
 
     #[test]
-    fn entry_password_policy_rejects_empty_create_passwords() {
-        let error = validate_entry_password("").expect_err("empty passwords should be rejected");
-
-        assert_eq!(error.code, "invalid_input");
-        assert!(validate_entry_password(&test_credential("valid")).is_ok());
-    }
-
-    #[test]
-    fn update_entry_dto_omitted_password_means_unchanged() {
-        let dto: UpdateEntryDto =
-            serde_json::from_str(r#"{"title":"GitHub"}"#).expect("update dto should deserialize");
-        let patch = entry_patch_from_dto(dto);
-
-        assert!(patch.password.is_none());
-        assert!(validate_optional_entry_password(patch.password.as_deref()).is_ok());
-    }
-
-    #[test]
-    fn entry_password_policy_rejects_empty_update_passwords() {
-        let dto = UpdateEntryDto {
-            password: Some(SecretString::new(String::new())),
-            ..UpdateEntryDto::default()
-        };
-        let error = validate_optional_entry_password(
-            dto.password.as_ref().map(SecretString::expose_secret),
-        )
-        .expect_err("empty update passwords should be rejected");
-
-        assert_eq!(error.code, "invalid_input");
-    }
-
-    #[test]
     fn update_settings_persistence_failure_leaves_session_and_settings_unchanged() {
         let state = AppState::default();
-        let password = test_vault_passphrase();
-        let entry = create_entry_with_revisions(3);
-        let entry_id = entry.id.clone();
         let root = unique_temp_dir();
-        fs::create_dir_all(&root).expect("create fixture directory");
-        let vault_path = root.join("vault.arca");
-        let (meta, snapshot) =
-            core_vault::create_vault_with_snapshot(&vault_path, &password, "Fixture")
-                .expect("create vault fixture");
-        let original_settings = Settings {
-            entry_revision_limit: DEFAULT_ENTRY_REVISION_LIMIT,
-            ..Settings::default()
-        };
-
-        *state.settings().expect("settings lock should be available") = original_settings.clone();
-        {
-            let mut session = state.session().expect("session lock should be available");
-            session.unlock(vault_path.clone(), password, meta, vec![entry.clone()]);
-            session.file_snapshot = Some(snapshot);
-        }
-        fs::write(&vault_path, b"external test edit").expect("write external fixture");
+        let path = root.join("vault.arca");
+        let (_, entry) = create_revision_fixture(&state, &path, 2);
+        let original_settings = state.settings().expect("read settings").clone();
+        fs::write(&path, b"external test edit").expect("write external fixture");
 
         let error = update_settings_in_state(
             Settings {
@@ -1178,135 +598,108 @@ mod tests {
             },
             &state,
         )
-        .expect_err("saving over an external edit should fail");
+        .expect_err("must reject saving over an external edit");
 
         assert_eq!(error.code, "external_file_changed");
-        assert!(fs::read(&vault_path).is_ok_and(|bytes| bytes == b"external test edit"));
-        let session = state.session().expect("session lock should be available");
-        let stored_entry = session
-            .entries
-            .iter()
-            .find(|stored| stored.id == entry_id)
-            .expect("entry should remain in memory");
-        assert_eq!(stored_entry.revisions.len(), entry.revisions.len());
-        drop(session);
         assert_eq!(
-            *state.settings().expect("settings lock should be available"),
-            original_settings
+            error.message,
+            "Vault file changed outside Arca. Reopen the vault before saving."
         );
-        fs::remove_dir_all(root).expect("remove failed persistence fixture");
+        assert!(fs::read(&path).is_ok_and(|bytes| bytes == b"external test edit"));
+        assert_eq!(
+            state
+                .session()
+                .get_entry_revisions(&entry)
+                .expect("retain revisions")
+                .len(),
+            2
+        );
+        assert_eq!(*state.settings().expect("read settings"), original_settings);
+        fs::remove_dir_all(root).expect("remove fixture");
     }
 
     #[test]
     fn update_settings_lowering_revision_limit_persists_trimmed_revisions() {
         let state = AppState::default();
         let root = unique_temp_dir();
-        let vault_path = root.join("revision-retention.arca");
-        let password = test_vault_passphrase();
-        let (meta, snapshot) =
-            core_vault::create_vault_with_snapshot(&vault_path, &password, "Revision Retention")
-                .expect("create vault");
-        let entry = create_entry_with_revisions(4);
-
-        {
-            let mut session = state.session().expect("session lock should be available");
-            session.unlock(vault_path.clone(), password.clone(), meta, vec![entry]);
-            session.file_snapshot = Some(snapshot);
-        }
+        let path = root.join("vault.arca");
+        let (password, entry) = create_revision_fixture(&state, &path, 2);
 
         update_settings_in_state(
             Settings {
-                entry_revision_limit: 2,
+                entry_revision_limit: 1,
                 ..Settings::default()
             },
             &state,
         )
-        .expect("settings update should persist trimmed revisions");
-
-        assert_eq!(
-            state
-                .session()
-                .expect("session lock should be available")
-                .entries[0]
-                .revisions
-                .len(),
-            2
-        );
+        .expect("persist trimmed revisions");
         assert_eq!(
             state
                 .settings()
-                .expect("settings lock should be available")
+                .expect("read settings")
                 .entry_revision_limit,
-            2
+            1
         );
 
-        let (_meta, persisted_entries) =
-            core_vault::open_vault(&vault_path, &password).expect("open persisted vault");
-        assert_eq!(persisted_entries[0].revisions.len(), 2);
-
-        fs::remove_dir_all(root).expect("remove revision retention fixture");
+        state.session().lock().expect("lock fixture");
+        state
+            .session()
+            .unlock(path, password)
+            .expect("reopen fixture");
+        assert_eq!(
+            state
+                .session()
+                .get_entry_revisions(&entry)
+                .expect("load revisions")
+                .len(),
+            1
+        );
+        fs::remove_dir_all(root).expect("remove fixture");
     }
 
-    fn test_vault_passphrase() -> Zeroizing<String> {
-        Zeroizing::new(
+    fn create_revision_fixture(
+        state: &AppState,
+        path: &Path,
+        revisions: usize,
+    ) -> (SecretString, String) {
+        let session = state.session();
+        let password = synthetic_password();
+        session
+            .create(path.to_path_buf(), password.clone(), "Revision fixture")
+            .expect("create fixture");
+        let entry = session
+            .create_entry(CreateEntryDto {
+                title: "Work".into(),
+                username: "fixture".into(),
+                password: synthetic_password(),
+                collection: None,
+                url: None,
+                notes: None,
+                tags: Vec::new(),
+            })
+            .expect("create fixture entry");
+        for _ in 0..revisions {
+            session
+                .update_entry(
+                    &entry.id,
+                    UpdateEntryDto {
+                        password: Some(synthetic_password()),
+                        ..UpdateEntryDto::default()
+                    },
+                    MAX_ENTRY_REVISION_LIMIT,
+                )
+                .expect("save fixture revision");
+        }
+        (password, entry.id)
+    }
+
+    fn synthetic_password() -> SecretString {
+        SecretString::new(
             generate_password(GeneratorConfigDto::default())
                 .expect("generate fixture passphrase")
                 .expose_secret()
                 .to_owned(),
         )
-    }
-
-    fn test_credential(label: &str) -> String {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock should be after unix epoch")
-            .as_nanos();
-
-        format!("test-credential-{label}-{nanos}")
-    }
-
-    fn create_entry_with_revisions(count: usize) -> vault_core::VaultEntry {
-        let mut entry = create_entry("GitHub", "arca", &test_credential("current"));
-
-        for index in 0..count {
-            update_entry(
-                &mut entry,
-                EntryPatch {
-                    title: Some(format!("GitHub {index}")),
-                    password: Some(test_credential(&format!("revision-{index}"))),
-                    ..EntryPatch::default()
-                },
-            );
-        }
-
-        entry
-    }
-
-    fn test_meta() -> VaultMeta {
-        VaultMeta {
-            name: "Test Vault".to_string(),
-            created_at: "2026-08-19T00:00:00+00:00".to_string(),
-            modified_at: "2026-08-19T00:00:00+00:00".to_string(),
-        }
-    }
-
-    fn unlock_with_entry(state: &AppState, entry: vault_core::VaultEntry) {
-        state
-            .session()
-            .expect("session lock should be available")
-            .unlock(
-                PathBuf::from("in-memory.arca"),
-                Zeroizing::new(test_credential("vault")),
-                test_meta(),
-                vec![entry],
-            );
-    }
-
-    fn expect_error<T>(result: Result<T, ArcaError>, message: &str) -> ArcaError {
-        match result {
-            Ok(_) => panic!("{message}"),
-            Err(error) => error,
-        }
     }
 
     #[test]

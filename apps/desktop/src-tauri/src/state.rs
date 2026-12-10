@@ -1,76 +1,23 @@
-use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
-use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use vault_core::entry::DEFAULT_ENTRY_REVISION_LIMIT;
-use vault_core::vault::VaultFileSnapshot;
-use vault_core::{VaultEntry, VaultMeta};
-use zeroize::Zeroizing;
+use vault_api::desktop_session::{DesktopVaultSession, DEFAULT_ENTRY_REVISION_LIMIT};
 
 use crate::error::ArcaError;
 
+#[derive(Default)]
 pub struct AppState {
-    session: Mutex<SessionState>,
+    session: DesktopVaultSession,
     settings: Mutex<Settings>,
 }
 
 impl AppState {
-    pub fn session(&self) -> Result<MutexGuard<'_, SessionState>, ArcaError> {
-        self.session.lock().map_err(|_| ArcaError::state_lock())
+    pub fn session(&self) -> &DesktopVaultSession {
+        &self.session
     }
 
     pub fn settings(&self) -> Result<MutexGuard<'_, Settings>, ArcaError> {
         self.settings.lock().map_err(|_| ArcaError::state_lock())
-    }
-}
-
-impl Default for AppState {
-    fn default() -> Self {
-        Self {
-            session: Mutex::new(SessionState::default()),
-            settings: Mutex::new(Settings::default()),
-        }
-    }
-}
-
-#[derive(Default)]
-pub struct SessionState {
-    pub master_password: Option<Zeroizing<String>>,
-    pub vault_path: Option<PathBuf>,
-    pub file_snapshot: Option<VaultFileSnapshot>,
-    pub entries: Vec<VaultEntry>,
-    pub meta: Option<VaultMeta>,
-    pub last_active: Option<Instant>,
-}
-
-impl SessionState {
-    pub fn unlock(
-        &mut self,
-        vault_path: PathBuf,
-        master_password: Zeroizing<String>,
-        meta: VaultMeta,
-        entries: Vec<VaultEntry>,
-    ) {
-        self.master_password = Some(master_password);
-        self.vault_path = Some(vault_path);
-        self.file_snapshot = None;
-        self.entries = entries;
-        self.meta = Some(meta);
-        self.touch();
-    }
-
-    pub fn lock(&mut self) {
-        self.master_password = None;
-        self.vault_path = None;
-        self.file_snapshot = None;
-        self.entries.clear();
-        self.meta = None;
-        self.last_active = None;
-    }
-
-    pub fn touch(&mut self) {
-        self.last_active = Some(Instant::now());
     }
 }
 

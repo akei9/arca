@@ -28,12 +28,13 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use zeroize::Zeroizing;
 
-use vault_core::entry::{self as core_entry, EntryPatch, DEFAULT_ENTRY_REVISION_LIMIT};
+use vault_core::entry::{self as core_entry, DEFAULT_ENTRY_REVISION_LIMIT};
 use vault_core::quick_unlock::encrypted_vault_digest;
 use vault_core::types::{EntryRevision, VaultEntry, VaultMeta};
 use vault_core::vault as core_vault;
 use vault_core::VaultError;
 
+use crate::entry_mapping::{entry_from_request, entry_patch, entry_view, revision_view};
 use crate::{
     ApiError, ApiOperation, AuditFinding, AuditFindingKind, AuditSeverity, ClientKind,
     CreateEntryRequest, EntryMutation, EntryView, ErrorCode, GeneratedSecret, GeneratorParams,
@@ -687,15 +688,7 @@ impl MobileVaultSession {
             return Err(ApiError::stable(ErrorCode::InvalidInput));
         }
 
-        let mut entry = core_entry::create_entry(
-            &request.title,
-            &request.username,
-            request.password.expose_secret(),
-        );
-        entry.collection = request.collection;
-        entry.url = request.url;
-        entry.notes = request.notes;
-        entry.tags = request.tags;
+        let entry = entry_from_request(request);
         let view = entry_view(&entry);
         let unlocked = self.unlocked_mut()?;
         unlocked.entries.push(entry);
@@ -939,47 +932,6 @@ fn mobile_summary(meta: &VaultMeta, entry_count: usize) -> MobileVaultSummary {
         name: meta.name.clone(),
         entry_count,
         modified_at: meta.modified_at.clone(),
-    }
-}
-
-fn entry_view(entry: &VaultEntry) -> EntryView {
-    EntryView {
-        id: entry.id.clone(),
-        title: entry.title.clone(),
-        username: entry.username.clone(),
-        collection: entry.collection.clone(),
-        url: entry.url.clone(),
-        notes: entry.notes.clone(),
-        tags: entry.tags.clone(),
-        created_at: entry.created_at.clone(),
-        updated_at: entry.updated_at.clone(),
-        revision_count: entry.revisions.len(),
-    }
-}
-
-fn revision_view(revision: &EntryRevision, password_changed: bool) -> RevisionView {
-    RevisionView {
-        captured_at: revision.captured_at.clone(),
-        updated_at: revision.updated_at.clone(),
-        title: revision.title.clone(),
-        username: revision.username.clone(),
-        collection: revision.collection.clone(),
-        url: revision.url.clone(),
-        notes: revision.notes.clone(),
-        tags: revision.tags.clone(),
-        password_changed,
-    }
-}
-
-fn entry_patch(mutation: EntryMutation) -> EntryPatch {
-    EntryPatch {
-        title: mutation.title,
-        username: mutation.username,
-        password: mutation.password.map(SecretString::into_inner),
-        collection: mutation.collection,
-        url: mutation.url,
-        notes: mutation.notes,
-        tags: mutation.tags,
     }
 }
 
