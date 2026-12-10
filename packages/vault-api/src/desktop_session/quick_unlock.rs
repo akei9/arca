@@ -1,0 +1,403 @@
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use vault_core::quick_unlock::SealedQuickUnlock;
+
+use super::{
+    core_vault, monotonic_now, ApiError, ApiOperation, DesktopSessionError, DesktopSessionState,
+    DesktopVaultSession, ErrorCode, SecretString, UnlockedDesktopVault, VaultFileSnapshot,
+    VaultSummary,
+};
+pub use crate::quick_unlock::{IssuedQuickUnlock, QuickUnlockCredential};
+
+const QUICK_UNLOCK_WINDOW: Duration = Duration::from_secs(8 * 60 * 60);
+
+#[derive(Clone, Copy)]
+pub(super) struct ClockSample {
+    monotonic: Duration,
+    wall: SystemTime,
+}
+
+impl ClockSample {
+    fn read() -> Option<Self> {
+        Some(Self {
+            monotonic: monotonic_now()?,
+            wall: SystemTime::now(),
+        })
+    }
+}
+
+pub(super) struct DesktopQuickUnlockWindow {
+    authenticated: ClockSample,
+    last: ClockSample,
+}
+
+impl DesktopQuickUnlockWindow {
+    pub(super) fn start() -> Option<Self> {
+        let authenticated = ClockSample::read()?;
+        Some(Self {
+            authenticated,
+            last: authenticated,
+        })
+    }
+
+    fn check(&mut self, now: Option<ClockSample>) -> bool {
+        let Some(now) = now else { return false };
+        if now.monotonic < self.last.monotonic
+            || now.wall < self.last.wall
+            || now.monotonic - self.authenticated.monotonic >= QUICK_UNLOCK_WINDOW
+            || now
+                .wall
+                .duration_since(self.authenticated.wall)
+                .is_ok_and(|elapsed| elapsed >= QUICK_UNLOCK_WINDOW)
+        {
+            return false;
+        }
+        self.last = now;
+        true
+    }
+}
+
+#[derive(Clone)]
+struct DesktopVaultBinding {
+    path: PathBuf,
+    // The verified snapshot includes the canonical path, file identity, and encrypted digest.
+    snapshot: VaultFileSnapshot,
+    registration: u64,
+}
+
+pub(super) struct DesktopQuickUnlockEnrollment {
+    sealed: SealedQuickUnlock,
+    binding: DesktopVaultBinding,
+    active: bool,
+}
+
+/// A native-only ticket for one biometric prompt. It contains no wrapping key.
+#[derive(Debug)]
+pub struct DesktopQuickUnlockAttempt {
+    enrollment_id: String,
+    generation: u64,
+}
+
+impl DesktopQuickUnlockAttempt {
+    pub fn enrollment_id(&self) -> &str {
+        &self.enrollment_id
+    }
+}
+
+impl DesktopVaultSession {
+    /// Begin opt-in after a verified passphrase unlock. The record stays inactive
+    /// until the native adapter confirms that it stored the wrapping credential.
+    pub fn issue_quick_unlock(&self) -> Result<IssuedQuickUnlock, DesktopSessionError> {
+        self.client
+            .require_operation(ApiOperation::IssueQuickUnlock)?;
+        let mut state = self.state()?;
+        state.check_deadlines();
+        if state.quick_unlock_window.is_none() || state.enrollment.is_some() {
+            return Err(unavailable());
+        }
+        let vault = state.vault.as_ref().ok_or_else(unavailable)?;
+        let snapshot = vault.snapshot.as_ref().ok_or_else(unavailable)?;
+        if snapshot.unix_identity().is_none() {
+            return Err(unavailable());
+        }
+        let (sealed, credential) =
+            SealedQuickUnlock::seal(vault.passphrase.expose_secret()).ok_or_else(unavailable)?;
+        let enrollment_id = sealed.enrollment_id().to_owned();
+        let binding = DesktopVaultBinding {
+            path: vault.path.clone(),
+            snapshot: snapshot.clone(),
+            registration: vault.registration,
+        };
+        state.check_deadlines();
+        if state.quick_unlock_window.is_none() || state.vault.is_none() {
+            return Err(unavailable());
+        }
+        state.enrollment = Some(DesktopQuickUnlockEnrollment {
+            sealed,
+            binding,
+            active: false,
+        });
+        Ok(IssuedQuickUnlock {
+            enrollment_id,
+            credential: QuickUnlockCredential(credential),
+        })
+    }
+
+    /// Finish enrollment only after protected storage succeeds for this exact ID.
+    pub fn confirm_quick_unlock(&self, enrollment_id: &str) -> Result<(), DesktopSessionError> {
+        self.client
+            .require_operation(ApiOperation::IssueQuickUnlock)?;
+        let mut state = self.state()?;
+        state.check_deadlines();
+        let vault = state.vault.as_ref().ok_or_else(unavailable)?;
+        let registration = vault.registration;
+        let enrollment = state
+            .enrollment
+            .as_ref()
+            .filter(|enrollment| {
+                enrollment.sealed.enrollment_id() == enrollment_id
+                    && enrollment.binding.registration == registration
+            })
+            .ok_or_else(unavailable)?;
+        if !snapshot_matches(&enrollment.binding.path, &enrollment.binding.snapshot) {
+            state.retire_quick_unlock();
+            return Err(unavailable());
+        }
+        state.check_deadlines();
+        state.enrollment.as_mut().ok_or_else(unavailable)?.active = true;
+        Ok(())
+    }
+
+    /// Lock without retaining plaintext. An active enrollment can survive this lock.
+    pub fn lock_for_quick_unlock(&self) -> Result<Option<String>, DesktopSessionError> {
+        self.client
+            .require_operation(ApiOperation::LockForQuickUnlock)?;
+        let state = self.lock_state()?;
+        Ok(state.active_enrollment_id().map(str::to_owned))
+    }
+
+    /// Determine eligibility before starting any native biometric interaction.
+    pub fn prepare_quick_unlock(
+        &self,
+        path: &Path,
+    ) -> Result<DesktopQuickUnlockAttempt, DesktopSessionError> {
+        self.client
+            .require_operation(ApiOperation::RedeemQuickUnlock)?;
+        let mut state = self.state()?;
+        state.check_deadlines();
+        if state.vault.is_some() {
+            return Err(unavailable());
+        }
+        let enrollment = state
+            .enrollment
+            .as_ref()
+            .filter(|enrollment| enrollment.active)
+            .ok_or_else(unavailable)?;
+        if enrollment.binding.path != path {
+            state.retire_quick_unlock();
+            return Err(unavailable());
+        }
+        let enrollment_id = enrollment.sealed.enrollment_id().to_owned();
+        state.advance_generation();
+        Ok(DesktopQuickUnlockAttempt {
+            enrollment_id,
+            generation: state.generation,
+        })
+    }
+
+    /// Redeem a previously prepared native attempt with a credential read from protected storage.
+    pub fn redeem_quick_unlock(
+        &self,
+        attempt: DesktopQuickUnlockAttempt,
+        credential: QuickUnlockCredential,
+    ) -> Result<VaultSummary, DesktopSessionError> {
+        self.client
+            .require_operation(ApiOperation::RedeemQuickUnlock)?;
+        let binding = {
+            let mut state = self.state()?;
+            state.check_deadlines();
+            state.current_attempt(&attempt)?.binding.clone()
+        };
+        let result = self.open_quick_unlock(&attempt, binding, credential);
+        self.finish_quick_unlock(&attempt, result)
+    }
+
+    fn open_quick_unlock(
+        &self,
+        attempt: &DesktopQuickUnlockAttempt,
+        binding: DesktopVaultBinding,
+        credential: QuickUnlockCredential,
+    ) -> Result<UnlockedDesktopVault, DesktopSessionError> {
+        let (encrypted, snapshot) =
+            core_vault::read_vault_snapshot(&binding.path).map_err(|_| unavailable())?;
+        if snapshot != binding.snapshot {
+            return Err(unavailable());
+        }
+        let passphrase = {
+            let mut state = self.state()?;
+            state.check_deadlines();
+            state
+                .current_attempt(attempt)?
+                .sealed
+                .unseal(&credential.0)
+                .ok_or_else(unavailable)?
+        };
+        drop(credential);
+        let (meta, entries) =
+            core_vault::open_vault_bytes(&encrypted, &passphrase).map_err(|_| unavailable())?;
+        Ok(UnlockedDesktopVault {
+            path: binding.path,
+            passphrase: SecretString(passphrase),
+            meta,
+            entries,
+            snapshot: Some(snapshot),
+            last_native_activity: monotonic_now().ok_or_else(unavailable)?,
+            registration: binding.registration,
+            opened_with_quick_unlock: true,
+        })
+    }
+
+    fn finish_quick_unlock(
+        &self,
+        attempt: &DesktopQuickUnlockAttempt,
+        result: Result<UnlockedDesktopVault, DesktopSessionError>,
+    ) -> Result<VaultSummary, DesktopSessionError> {
+        let mut state = self.state()?;
+        state.check_deadlines();
+        let binding = &state.current_attempt(attempt)?.binding;
+        // Check the path again after KDBX authentication, just before publishing the session.
+        let result = result.and_then(|vault| {
+            snapshot_matches(&binding.path, &binding.snapshot)
+                .then_some(vault)
+                .ok_or_else(unavailable)
+        });
+        state.check_deadlines();
+        state.current_attempt(attempt)?;
+        match result {
+            Ok(vault) => {
+                let summary = vault.summary();
+                state.advance_generation();
+                state.inactivity_lock_pending = false;
+                state.vault = Some(vault);
+                Ok(summary)
+            }
+            Err(error) => {
+                state.retire_quick_unlock();
+                Err(error)
+            }
+        }
+    }
+
+    /// Revoke the current enrollment before removing its platform credential. Stale IDs are ignored.
+    pub fn revoke_quick_unlock(&self, enrollment_id: &str) -> Result<(), DesktopSessionError> {
+        self.client
+            .require_operation(ApiOperation::RevokeQuickUnlock)?;
+        let mut state = self.state()?;
+        state.check_deadlines();
+        if state
+            .enrollment
+            .as_ref()
+            .is_some_and(|enrollment| enrollment.sealed.enrollment_id() == enrollment_id)
+        {
+            state.retire_quick_unlock();
+        }
+        Ok(())
+    }
+
+    /// Report the active enrollment ID for native status and stale-item reconciliation.
+    pub fn quick_unlock_enrollment_id(&self) -> Result<Option<String>, DesktopSessionError> {
+        self.client
+            .require_operation(ApiOperation::RedeemQuickUnlock)?;
+        let mut state = self.state()?;
+        state.check_deadlines();
+        Ok(state.active_enrollment_id().map(str::to_owned))
+    }
+}
+
+impl DesktopSessionState {
+    pub(super) fn advance_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub(super) fn retire_quick_unlock(&mut self) {
+        self.enrollment = None;
+        self.quick_unlock_window = None;
+        self.advance_generation();
+        if self
+            .vault
+            .as_ref()
+            .is_some_and(|vault| vault.opened_with_quick_unlock)
+        {
+            self.vault = None;
+            self.inactivity_lock_pending = true;
+        }
+    }
+
+    pub(super) fn routine_lock(&mut self) {
+        self.vault = None;
+        if self.active_enrollment_id().is_none() {
+            self.retire_quick_unlock();
+        } else {
+            self.advance_generation();
+        }
+    }
+
+    pub(super) fn expire_quick_unlock(&mut self, now: Option<ClockSample>) {
+        if self
+            .quick_unlock_window
+            .as_mut()
+            .is_some_and(|window| !window.check(now))
+        {
+            self.retire_quick_unlock();
+        }
+    }
+
+    pub(super) fn check_deadlines(&mut self) {
+        self.check_deadlines_at(monotonic_now());
+    }
+
+    pub(super) fn check_deadlines_at(&mut self, now: Option<Duration>) {
+        if self.quick_unlock_window.is_some() {
+            self.expire_quick_unlock(now.map(|monotonic| ClockSample {
+                monotonic,
+                wall: SystemTime::now(),
+            }));
+        }
+        if let Some(now) = now {
+            self.expire_inactivity(now);
+        } else if self.vault.is_some() && self.inactivity_timeout.is_some() {
+            self.routine_lock();
+            self.inactivity_lock_pending = true;
+        }
+    }
+
+    fn active_enrollment_id(&self) -> Option<&str> {
+        self.enrollment
+            .as_ref()
+            .filter(|enrollment| enrollment.active)
+            .map(|enrollment| enrollment.sealed.enrollment_id())
+    }
+
+    fn current_attempt(
+        &self,
+        attempt: &DesktopQuickUnlockAttempt,
+    ) -> Result<&DesktopQuickUnlockEnrollment, DesktopSessionError> {
+        if self.vault.is_some() || self.generation != attempt.generation {
+            return Err(unavailable());
+        }
+        self.enrollment
+            .as_ref()
+            .filter(|enrollment| {
+                enrollment.active && enrollment.sealed.enrollment_id() == attempt.enrollment_id
+            })
+            .ok_or_else(unavailable)
+    }
+
+    pub(super) fn update_enrollment_binding(&mut self) {
+        if let (Some(vault), Some(enrollment)) = (&self.vault, self.enrollment.as_mut()) {
+            if vault.registration == enrollment.binding.registration {
+                if let Some(snapshot) = vault
+                    .snapshot
+                    .as_ref()
+                    .filter(|snapshot| snapshot.unix_identity().is_some())
+                {
+                    enrollment.binding.snapshot = snapshot.clone();
+                    return;
+                }
+            }
+            self.retire_quick_unlock();
+        }
+    }
+}
+
+fn snapshot_matches(path: &Path, expected: &VaultFileSnapshot) -> bool {
+    core_vault::read_vault_snapshot(path).is_ok_and(|(_, current)| &current == expected)
+}
+
+fn unavailable() -> DesktopSessionError {
+    ApiError::stable(ErrorCode::QuickUnlockUnavailable).into()
+}
+
+#[cfg(test)]
+mod tests;

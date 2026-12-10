@@ -8,6 +8,7 @@
 //! | Client kind | Capabilities |
 //! | --- | --- |
 //! | `DesktopApp` | all initial capabilities |
+//! | `MacosDesktopApp` | all initial capabilities plus session-only `QuickUnlock` |
 //! | `BrowserExtension` | `Unlock`, `ReadMeta`, `CopySecret` |
 //! | `IosApp` | all initial capabilities except `ExportPlaintext`, plus `QuickUnlock` and `PersistentQuickUnlock` |
 //! | `AndroidApp` | all initial capabilities except `ExportPlaintext`, plus `QuickUnlock` |
@@ -26,6 +27,7 @@ pub mod desktop_session;
 mod entry_mapping;
 mod generator;
 pub mod mobile_session;
+mod quick_unlock;
 
 pub use generator::generate_secret;
 
@@ -88,7 +90,7 @@ impl<'de> Deserialize<'de> for SecretString {
 
 pub const KDBX_FORMAT_VERSION: u16 = 4;
 pub const ARCA_SEMANTICS_VERSION: u16 = 1;
-pub const CLIENT_PROTOCOL_VERSION: u16 = 1;
+pub const CLIENT_PROTOCOL_VERSION: u16 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -106,6 +108,17 @@ impl ContractVersions {
             arca_semantics_version: ARCA_SEMANTICS_VERSION,
             client_protocol_version: CLIENT_PROTOCOL_VERSION,
         }
+    }
+
+    /// Refuses clients built for a different IPC protocol version.
+    pub fn ensure_client_protocol_supported(&self) -> Result<(), ApiError> {
+        if self.client_protocol_version != CLIENT_PROTOCOL_VERSION {
+            return Err(ApiError::new(
+                ErrorCode::InvalidInput,
+                "unsupported client protocol version",
+            ));
+        }
+        Ok(())
     }
 
     /// Rejects writer paths that would rewrite newer Arca semantics.
@@ -351,6 +364,21 @@ const DESKTOP_CAPABILITIES: &[Capability] = &[
     Capability::DeletePermanent,
 ];
 
+const MACOS_DESKTOP_CAPABILITIES: &[Capability] = &[
+    Capability::Unlock,
+    Capability::ReadMeta,
+    Capability::RevealSecret,
+    Capability::CopySecret,
+    Capability::MutateEntry,
+    Capability::CreateVault,
+    Capability::ChangeKdf,
+    Capability::ExportPlaintext,
+    Capability::ExportKdbx,
+    Capability::ReadHistory,
+    Capability::DeletePermanent,
+    Capability::QuickUnlock,
+];
+
 const ALL_CAPABILITIES: &[Capability] = &[
     Capability::Unlock,
     Capability::ReadMeta,
@@ -414,6 +442,7 @@ const FUTURE_SYNC_SERVER_CAPABILITIES: &[Capability] = &[];
 #[serde(rename_all = "camelCase")]
 pub enum ClientKind {
     DesktopApp,
+    MacosDesktopApp,
     BrowserExtension,
     IosApp,
     AndroidApp,
@@ -427,6 +456,7 @@ impl ClientKind {
     pub fn capabilities(self) -> &'static [Capability] {
         match self {
             Self::DesktopApp => DESKTOP_CAPABILITIES,
+            Self::MacosDesktopApp => MACOS_DESKTOP_CAPABILITIES,
             Self::BrowserExtension => BROWSER_EXTENSION_CAPABILITIES,
             Self::IosApp => IOS_APP_CAPABILITIES,
             Self::AndroidApp => MOBILE_APP_CAPABILITIES,
@@ -474,6 +504,7 @@ impl ClientKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::DesktopApp => "desktopApp",
+            Self::MacosDesktopApp => "macosDesktopApp",
             Self::BrowserExtension => "browserExtension",
             Self::IosApp => "iosApp",
             Self::AndroidApp => "androidApp",

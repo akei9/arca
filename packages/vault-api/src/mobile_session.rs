@@ -44,13 +44,13 @@ use crate::{
 mod persistent_quick_unlock;
 mod quick_unlock;
 
+pub use crate::quick_unlock::{IssuedQuickUnlock, QuickUnlockCredential};
 use persistent_quick_unlock::PersistentMetadata;
 pub use persistent_quick_unlock::{
     IssuedPersistentQuickUnlock, PersistentQuickUnlockClock, PersistentQuickUnlockInfo,
     PersistentQuickUnlockTiming,
 };
 use quick_unlock::{Authentication, QuickUnlockBinding, QuickUnlockEnrollment, QuickUnlockWindow};
-pub use quick_unlock::{IssuedQuickUnlock, QuickUnlockCredential};
 
 /// Operations shared by both full mobile apps.
 pub const MOBILE_VAULT_SESSION_OPERATIONS: &[ApiOperation] = &[

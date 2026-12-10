@@ -6,6 +6,7 @@ export type SettingsTheme = Theme | LegacyTheme;
 export type GeneratorMode = 'random' | 'passphrase' | 'pin';
 export type ClientKind =
   | 'desktopApp'
+  | 'macosDesktopApp'
   | 'browserExtension'
   | 'iosApp'
   | 'androidApp'
@@ -23,7 +24,8 @@ export type Capability =
   | 'exportPlaintext'
   | 'exportKdbx'
   | 'readHistory'
-  | 'deletePermanent';
+  | 'deletePermanent'
+  | 'quickUnlock';
 export type AuditSeverity = 'high' | 'medium' | 'low';
 export type AuditFindingKind =
   | 'weakPassword'

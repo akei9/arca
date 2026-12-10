@@ -15,6 +15,11 @@ use crate::types::{EntryRevision, VaultEntry, VaultMeta};
 mod file;
 pub use file::VaultFileSnapshot;
 
+/// Read a checked encrypted snapshot without authenticating or decrypting it.
+pub fn read_vault_snapshot(path: &Path) -> Result<(Vec<u8>, VaultFileSnapshot), VaultError> {
+    file::read_snapshot(path)
+}
+
 const FIELD_TITLE: &str = "Title";
 const FIELD_USERNAME: &str = "UserName";
 const FIELD_PASSWORD: &str = "Password";
@@ -67,7 +72,7 @@ pub fn open_vault_with_snapshot(
     path: &Path,
     password: &str,
 ) -> Result<(VaultMeta, Vec<VaultEntry>, VaultFileSnapshot), VaultError> {
-    let (encrypted, snapshot) = file::read_snapshot(path).map_err(|error| match error {
+    let (encrypted, snapshot) = read_vault_snapshot(path).map_err(|error| match error {
         VaultError::IoError(ref io_error) if io_error.kind() == ErrorKind::NotFound => {
             VaultError::FileNotFound(path.display().to_string())
         }
@@ -367,8 +372,8 @@ mod tests {
 
     use super::{
         create_vault, create_vault_bytes, create_vault_with_snapshot, open_vault, open_vault_bytes,
-        open_vault_with_snapshot, save_vault, save_vault_bytes, save_vault_if_unchanged,
-        FIELD_REVISIONS,
+        open_vault_with_snapshot, read_vault_snapshot, save_vault, save_vault_bytes,
+        save_vault_if_unchanged, FIELD_REVISIONS,
     };
     use crate::entry::{create_entry, update_entry, EntryPatch};
     use crate::error::VaultError;
@@ -385,7 +390,11 @@ mod tests {
             save_vault_if_unchanged(&path, &original, &password, &meta, &[]).expect("save vault");
         let (_, _, reopened) =
             open_vault_with_snapshot(&path, &password).expect("open saved vault");
-        let bytes = std::fs::read(&path).expect("read encrypted vault bytes");
+        let (bytes, verified) = read_vault_snapshot(&path).expect("verify encrypted vault bytes");
+        assert_eq!(
+            bytes,
+            std::fs::read(&path).expect("read encrypted vault bytes")
+        );
 
         assert_ne!(original.digest(), new.digest());
         assert_eq!(
@@ -393,6 +402,7 @@ mod tests {
             crate::quick_unlock::encrypted_vault_digest(&bytes)
         );
         assert_eq!(new, reopened);
+        assert_eq!(new, verified);
     }
 
     #[test]
