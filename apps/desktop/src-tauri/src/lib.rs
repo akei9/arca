@@ -1,13 +1,15 @@
 pub mod commands;
 pub mod error;
+mod inactivity;
 pub mod preferences;
 pub mod state;
 
 use commands::{
     create_entry, create_vault, delete_entry, forget_recent_vault, generate_password, get_entry,
-    get_entry_revisions, get_recent_vaults, get_settings, inspect_vault_path, list_entries,
-    lock_vault, remember_current_vault, reveal_entry_password, reveal_entry_revision_password,
-    search_entries, suggest_paths, unlock_vault, update_entry, update_settings,
+    get_entry_revisions, get_recent_vaults, get_settings, inspect_vault_path, is_vault_locked,
+    list_entries, lock_vault, remember_current_vault, reveal_entry_password,
+    reveal_entry_revision_password, search_entries, suggest_paths, unlock_vault, update_entry,
+    update_settings,
 };
 use preferences::PreferencesState;
 use state::AppState;
@@ -18,9 +20,11 @@ pub fn run() -> tauri::Result<()> {
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
         .manage(PreferencesState::default())
+        .setup(|app| inactivity::start(app.handle()))
         .invoke_handler(tauri::generate_handler![
             unlock_vault,
             lock_vault,
+            is_vault_locked,
             create_vault,
             get_recent_vaults,
             remember_current_vault,
@@ -40,5 +44,11 @@ pub fn run() -> tauri::Result<()> {
             get_settings,
             update_settings
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())?
+        .run(|_, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                inactivity::stop();
+            }
+        });
+    Ok(())
 }

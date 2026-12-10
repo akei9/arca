@@ -1,5 +1,6 @@
 <script lang="ts">
   import { getVersion } from '@tauri-apps/api/app';
+  import { listen } from '@tauri-apps/api/event';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { onMount } from 'svelte';
   import { cancelClipboardClear } from './lib/clipboard';
@@ -14,14 +15,13 @@
     shortcutLabel,
   } from './lib/keyboard';
   import { restoreRecentVaults } from './lib/recent-vault';
-  import { lockCurrentVault } from './lib/session';
+  import { lockCurrentVault, NATIVE_AUTO_LOCK_EVENT, syncNativeVaultLock } from './lib/session';
   import { getAuditState } from './lib/stores/audit.svelte';
   import { loadRuntimeSettings, runtimeSettings } from './lib/stores/settings.svelte';
   import { clearEntryDraft, vaultState } from './lib/stores/vault.svelte';
   import { loadThemePreference, uiState, type ViewName } from './lib/stores/ui.svelte';
 
   const BASE_FONT_SIZE = 13;
-  const ACTIVITY_EVENTS = ['pointerdown', 'keydown', 'wheel', 'touchstart'] as const;
   const isMacWindow = isMacPlatform();
   const tabShortcutMap: Record<string, ViewName> = {
     '1': 'list',
@@ -30,8 +30,6 @@
     '4': 'settings',
   };
 
-  let lastActivityAt = $state(Date.now());
-  let autoLockTimer: ReturnType<typeof setTimeout> | null = null;
   let isFullscreen = $state(false);
   let appVersion = $state('');
 
@@ -250,27 +248,6 @@
     }
   }
 
-  function recordActivity() {
-    if (!vaultState.locked) {
-      lastActivityAt = Date.now();
-    }
-  }
-
-  async function autoLockVault() {
-    if (vaultState.locked) {
-      return;
-    }
-
-    try {
-      await lockCurrentVault();
-    } catch {
-      uiState.notification = {
-        kind: 'error',
-        message: 'Unable to auto-lock vault',
-      };
-    }
-  }
-
   async function lockFromUserAction() {
     try {
       await lockCurrentVault();
@@ -294,13 +271,6 @@
         kind: 'error',
         message: 'Unable to open another vault',
       };
-    }
-  }
-
-  function clearAutoLockTimer() {
-    if (autoLockTimer) {
-      clearTimeout(autoLockTimer);
-      autoLockTimer = null;
     }
   }
 
@@ -336,6 +306,7 @@
   onMount(() => {
     let mounted = true;
     let unlistenResize: (() => void) | null = null;
+    let unlistenAutoLock: (() => void) | null = null;
     const windowHandle = safeGetCurrentWindow();
 
     loadThemePreference();
@@ -343,6 +314,19 @@
       uiState.theme = 'ink';
     }
     if (windowHandle) {
+      void listen(NATIVE_AUTO_LOCK_EVENT, () => { void syncNativeVaultLock(); })
+        .then((unlisten) => {
+          if (mounted) {
+            unlistenAutoLock = unlisten;
+            void syncNativeVaultLock();
+          } else {
+            unlisten();
+          }
+        })
+        .catch(() => {
+          // Native lock status is also reconciled on focus and unlock.
+        });
+      window.addEventListener('focus', syncNativeVaultLock);
       void restoreRecentVaults().catch(() => {
         uiState.notification = {
           kind: 'error',
@@ -389,46 +373,21 @@
         // Browser previews do not have a Tauri window to observe.
       });
 
-    for (const eventName of ACTIVITY_EVENTS) {
-      window.addEventListener(eventName, recordActivity, { passive: true });
-    }
     window.addEventListener('keydown', handleGlobalKeydown);
 
     return () => {
       mounted = false;
-      clearAutoLockTimer();
       unlistenResize?.();
-
-      for (const eventName of ACTIVITY_EVENTS) {
-        window.removeEventListener(eventName, recordActivity);
-      }
+      unlistenAutoLock?.();
+      window.removeEventListener('focus', syncNativeVaultLock);
       window.removeEventListener('keydown', handleGlobalKeydown);
     };
   });
 
   $effect(() => {
-    const timeoutMinutes = runtimeSettings.current.autoLockTimeoutMinutes;
-
-    clearAutoLockTimer();
-
-    if (vaultState.locked || timeoutMinutes === null || timeoutMinutes === undefined) {
-      return;
-    }
-
-    const timeoutMs = timeoutMinutes * 60 * 1000;
-    const elapsedMs = Date.now() - lastActivityAt;
-    const delayMs = Math.max(0, timeoutMs - elapsedMs);
-
-    autoLockTimer = setTimeout(() => {
-      void autoLockVault();
-    }, delayMs);
-
-    return clearAutoLockTimer;
-  });
-
-  $effect(() => {
-    if (!vaultState.locked) {
-      lastActivityAt = Date.now();
+    if (!vaultState.locked && safeGetCurrentWindow()) {
+      // Catch a lock that occurred while the unlock response was being rendered.
+      void syncNativeVaultLock();
     }
   });
 

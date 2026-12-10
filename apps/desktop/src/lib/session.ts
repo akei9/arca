@@ -1,6 +1,8 @@
-import { lockVault } from './ipc';
+import { isVaultLocked, lockVault } from './ipc';
 import { uiState } from './stores/ui.svelte';
 import { clearEntryDraft, vaultState } from './stores/vault.svelte';
+
+export const NATIVE_AUTO_LOCK_EVENT = 'desktop-vault-auto-locked';
 
 export async function lockCurrentVault(): Promise<void> {
   if (vaultState.locked) {
@@ -12,6 +14,7 @@ export async function lockCurrentVault(): Promise<void> {
 }
 
 export function applyLockedVaultState() {
+  vaultState.sessionGeneration += 1;
   vaultState.locked = true;
   vaultState.entries = [];
   vaultState.selectedEntry = null;
@@ -20,4 +23,18 @@ export function applyLockedVaultState() {
   uiState.unlockSurface = vaultState.vaultPath ? 'sealed' : 'two-pane';
   uiState.sealedPromptOpen = false;
   uiState.view = 'unlock';
+}
+
+export async function syncNativeVaultLock(): Promise<void> {
+  if (vaultState.locked) return;
+
+  const generation = vaultState.sessionGeneration;
+  try {
+    const locked = await isVaultLocked();
+    if (locked && generation === vaultState.sessionGeneration) {
+      applyLockedVaultState();
+    }
+  } catch {
+    // Rust still checks the deadline before each vault operation.
+  }
 }

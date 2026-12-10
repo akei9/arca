@@ -261,6 +261,10 @@ interface IpcCommandMap {
     args: undefined;
     result: Settings;
   };
+  is_vault_locked: {
+    args: undefined;
+    result: boolean;
+  };
   update_settings: {
     args: { settings: Settings };
     result: void;
@@ -288,6 +292,11 @@ export function unlockVault(path: string, password: string): Promise<VaultInfo> 
 /** Locks the active vault session in the desktop backend. */
 export function lockVault(): Promise<void> {
   return invokeCommand('lock_vault');
+}
+
+/** Reads the native lock status without extending the session. */
+export function isVaultLocked(): Promise<boolean> {
+  return invokeCommand('is_vault_locked');
 }
 
 /** Creates a new vault file and opens it as the active session. */

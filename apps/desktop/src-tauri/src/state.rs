@@ -1,7 +1,9 @@
 use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
-use vault_api::desktop_session::{DesktopVaultSession, DEFAULT_ENTRY_REVISION_LIMIT};
+use vault_api::desktop_session::{
+    DesktopVaultSession, DEFAULT_AUTO_LOCK_TIMEOUT_MINUTES, DEFAULT_ENTRY_REVISION_LIMIT,
+};
 
 use crate::error::ArcaError;
 
@@ -24,6 +26,7 @@ impl AppState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
+    #[serde(default = "default_auto_lock_timeout")]
     pub auto_lock_timeout_minutes: Option<u64>,
     pub clipboard_clear_seconds: Option<u64>,
     #[serde(default = "default_entry_revision_limit")]
@@ -35,13 +38,17 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            auto_lock_timeout_minutes: Some(15),
+            auto_lock_timeout_minutes: default_auto_lock_timeout(),
             clipboard_clear_seconds: Some(30),
             entry_revision_limit: DEFAULT_ENTRY_REVISION_LIMIT,
             theme: Theme::Paper,
             font_size: 13,
         }
     }
+}
+
+fn default_auto_lock_timeout() -> Option<u64> {
+    Some(DEFAULT_AUTO_LOCK_TIMEOUT_MINUTES)
 }
 
 fn default_entry_revision_limit() -> usize {
@@ -98,5 +105,19 @@ mod tests {
         assert_eq!(amber.theme, Theme::Ink);
         assert_eq!(terminal.entry_revision_limit, 5);
         assert_eq!(amber.entry_revision_limit, 5);
+    }
+
+    #[test]
+    fn omitted_timeout_uses_the_default_and_null_disables_it() {
+        let input = r#"{"clipboardClearSeconds":30,"theme":"paper","fontSize":13}"#;
+        let default: Settings = serde_json::from_str(input).expect("deserialize legacy settings");
+        assert_eq!(
+            default.auto_lock_timeout_minutes,
+            Settings::default().auto_lock_timeout_minutes
+        );
+
+        let input = r#"{"autoLockTimeoutMinutes":null,"clipboardClearSeconds":30,"theme":"paper","fontSize":13}"#;
+        let disabled: Settings = serde_json::from_str(input).expect("deserialize disabled timeout");
+        assert_eq!(disabled.auto_lock_timeout_minutes, None);
     }
 }

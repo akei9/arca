@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use vault_core::entry as core_entry;
 use vault_core::vault::{self as core_vault, VaultFileSnapshot};
@@ -19,6 +20,8 @@ use crate::{
 };
 
 pub use vault_core::entry::{DEFAULT_ENTRY_REVISION_LIMIT, MAX_ENTRY_REVISION_LIMIT};
+
+pub const DEFAULT_AUTO_LOCK_TIMEOUT_MINUTES: u64 = 15;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DesktopSessionError {
@@ -61,7 +64,50 @@ impl From<VaultError> for DesktopSessionError {
 
 #[derive(Default)]
 pub struct DesktopVaultSession {
-    vault: Mutex<Option<UnlockedDesktopVault>>,
+    state: Mutex<DesktopSessionState>,
+}
+
+struct DesktopSessionState {
+    vault: Option<UnlockedDesktopVault>,
+    inactivity_timeout: Option<Duration>,
+    inactivity_lock_pending: bool,
+}
+
+impl Default for DesktopSessionState {
+    fn default() -> Self {
+        Self {
+            vault: None,
+            inactivity_timeout: Some(Duration::from_secs(DEFAULT_AUTO_LOCK_TIMEOUT_MINUTES * 60)),
+            inactivity_lock_pending: false,
+        }
+    }
+}
+
+impl DesktopSessionState {
+    fn expire_inactivity(&mut self, now: Duration) {
+        if let (Some(vault), Some(timeout)) = (&self.vault, self.inactivity_timeout) {
+            if now
+                .checked_sub(vault.last_native_activity)
+                .is_none_or(|elapsed| elapsed >= timeout)
+            {
+                self.vault = None;
+                self.inactivity_lock_pending = true;
+            }
+        }
+    }
+
+    fn record_native_activity(&mut self, now: Duration) {
+        self.expire_inactivity(now);
+        if let Some(vault) = self.vault.as_mut() {
+            vault.last_native_activity = now;
+        }
+    }
+
+    fn set_inactivity_timeout(&mut self, timeout: Option<Duration>, now: Duration) {
+        self.expire_inactivity(now);
+        self.inactivity_timeout = timeout;
+        self.expire_inactivity(now);
+    }
 }
 
 struct UnlockedDesktopVault {
@@ -70,6 +116,7 @@ struct UnlockedDesktopVault {
     meta: VaultMeta,
     entries: Vec<VaultEntry>,
     snapshot: Option<VaultFileSnapshot>,
+    last_native_activity: Duration,
 }
 
 impl DesktopVaultSession {
@@ -88,12 +135,15 @@ impl DesktopVaultSession {
             entries.len(),
             meta.modified_at.clone(),
         );
-        *self.state()? = Some(UnlockedDesktopVault {
+        let mut state = self.state()?;
+        state.inactivity_lock_pending = false;
+        state.vault = Some(UnlockedDesktopVault {
             path,
             passphrase,
             meta,
             entries,
             snapshot: Some(snapshot),
+            last_native_activity: monotonic_now(),
         });
         Ok(summary)
     }
@@ -108,20 +158,46 @@ impl DesktopVaultSession {
         ClientKind::DesktopApp.require_operation(ApiOperation::CreateVault)?;
         let (meta, snapshot) =
             core_vault::create_vault_with_snapshot(&path, passphrase.expose_secret(), name)?;
-        *self.state()? = Some(UnlockedDesktopVault {
+        let mut state = self.state()?;
+        state.inactivity_lock_pending = false;
+        state.vault = Some(UnlockedDesktopVault {
             path,
             passphrase,
             meta,
             entries: Vec::new(),
             snapshot: Some(snapshot),
+            last_native_activity: monotonic_now(),
         });
         Ok(())
     }
 
     pub fn lock(&self) -> Result<(), DesktopSessionError> {
         ClientKind::DesktopApp.require_operation(ApiOperation::LockVault)?;
-        *self.state()? = None;
+        let mut state = self.state()?;
+        state.vault = None;
+        state.inactivity_lock_pending = false;
         Ok(())
+    }
+
+    /// Read native lock state without refreshing inactivity.
+    pub fn is_locked(&self) -> Result<bool, DesktopSessionError> {
+        ClientKind::DesktopApp.require_operation(ApiOperation::ReadVaultSummary)?;
+        let mut state = self.state()?;
+        state.expire_inactivity(monotonic_now());
+        Ok(state.vault.is_none())
+    }
+
+    /// Record input observed by the native window adapter. This is not an IPC operation.
+    pub fn record_native_activity(&self) -> Result<(), DesktopSessionError> {
+        self.state()?.record_native_activity(monotonic_now());
+        Ok(())
+    }
+
+    /// Enforce the deadline and consume any lock notification pending for the UI.
+    pub fn take_inactivity_lock_notification(&self) -> Result<bool, DesktopSessionError> {
+        let mut state = self.state()?;
+        state.expire_inactivity(monotonic_now());
+        Ok(std::mem::take(&mut state.inactivity_lock_pending))
     }
 
     /// Return the original locator for the authenticated vault, for recents.
@@ -240,11 +316,28 @@ impl DesktopVaultSession {
         })
     }
 
-    /// Apply a revision-retention setting to any open vault before saving the setting.
-    pub fn trim_revisions_if_unlocked(&self, limit: usize) -> Result<(), DesktopSessionError> {
+    /// Apply vault settings after any required revision trim has committed.
+    pub fn apply_settings(
+        &self,
+        revision_limit: usize,
+        timeout_minutes: Option<u64>,
+    ) -> Result<(), DesktopSessionError> {
         ClientKind::DesktopApp.require_operation(ApiOperation::SaveVault)?;
-        let limit = limit.min(MAX_ENTRY_REVISION_LIMIT);
-        if let Some(vault) = self.state()?.as_mut() {
+        let timeout = match timeout_minutes {
+            None => None,
+            Some(minutes @ 1..=240) => Some(Duration::from_secs(minutes * 60)),
+            Some(_) => {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidInput,
+                    "Auto-lock timeout must be between 1 and 240 minutes or disabled",
+                )
+                .into())
+            }
+        };
+        let limit = revision_limit.min(MAX_ENTRY_REVISION_LIMIT);
+        let mut state = self.state()?;
+        state.expire_inactivity(monotonic_now());
+        if let Some(vault) = state.vault.as_mut() {
             if vault
                 .entries
                 .iter()
@@ -257,11 +350,12 @@ impl DesktopVaultSession {
                 vault.persist_entries(entries)?;
             }
         }
+        state.set_inactivity_timeout(timeout, monotonic_now());
         Ok(())
     }
 
-    fn state(&self) -> Result<MutexGuard<'_, Option<UnlockedDesktopVault>>, DesktopSessionError> {
-        self.vault
+    fn state(&self) -> Result<MutexGuard<'_, DesktopSessionState>, DesktopSessionError> {
+        self.state
             .lock()
             .map_err(|_| DesktopSessionError::StateUnavailable)
     }
@@ -273,11 +367,27 @@ impl DesktopVaultSession {
     ) -> Result<T, DesktopSessionError> {
         ClientKind::DesktopApp.require_operation(operation)?;
         let mut state = self.state()?;
+        state.expire_inactivity(monotonic_now());
         let vault = state
+            .vault
             .as_mut()
             .ok_or_else(|| ApiError::stable(ErrorCode::VaultLocked))?;
         access(vault)
     }
+}
+
+#[cfg(target_os = "macos")]
+fn monotonic_now() -> Duration {
+    // Darwin's CLOCK_MONOTONIC advances during system sleep.
+    let time = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn monotonic_now() -> Duration {
+    use std::{sync::OnceLock, time::Instant};
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed()
 }
 
 impl UnlockedDesktopVault {
