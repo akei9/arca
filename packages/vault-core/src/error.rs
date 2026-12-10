@@ -20,6 +20,12 @@ pub enum VaultError {
     #[error("IO error: {0}")]
     IoError(#[from] std::io::Error),
 
+    #[error("Vault file changed outside Arca")]
+    ExternalFileChanged,
+
+    #[error("Vault save reached the filesystem but the commit could not be verified")]
+    SaveCommitUncertain,
+
     #[error("Serialization error: {0}")]
     SerializationError(String),
 }

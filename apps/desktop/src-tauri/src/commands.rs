@@ -74,11 +74,12 @@ fn unlock_vault_in_state(
     state: &AppState,
 ) -> Result<VaultInfo, ArcaError> {
     let vault_path = PathBuf::from(&path);
-    let (meta, entries) = core_vault::open_vault(&vault_path, &password)?;
+    let (meta, entries, snapshot) = core_vault::open_vault_with_snapshot(&vault_path, &password)?;
     let info = vault_info(&vault_path, &meta, entries.len());
     let mut session = state.session()?;
     session.unlock(vault_path, password, meta, entries);
 
+    session.file_snapshot = Some(snapshot);
     Ok(info)
 }
 
@@ -98,9 +99,10 @@ pub fn create_vault(
     state: State<'_, AppState>,
 ) -> Result<(), ArcaError> {
     let vault_path = PathBuf::from(path);
-    let meta = core_vault::create_vault(&vault_path, &password, &name)?;
+    let (meta, snapshot) = core_vault::create_vault_with_snapshot(&vault_path, &password, &name)?;
     let mut session = state.session()?;
     session.unlock(vault_path, Zeroizing::new(password), meta, Vec::new());
+    session.file_snapshot = Some(snapshot);
 
     Ok(())
 }
@@ -247,11 +249,12 @@ pub fn create_entry(
     entry.url = data.url;
     entry.notes = data.notes;
     entry.tags = data.tags;
-    session.entries.push(entry.clone());
-    persist_session(&session)?;
-    session.touch();
+    let dto = entry_metadata_dto(&entry);
+    let mut entries = stage_entries(&session);
+    entries.push(entry);
+    persist_entries(&mut session, entries)?;
 
-    Ok(entry_metadata_dto(&entry))
+    Ok(dto)
 }
 
 #[tauri::command]
@@ -266,21 +269,14 @@ pub fn update_entry(
     ensure_unlocked(&session)?;
     validate_optional_entry_password(data.password.as_ref().map(SecretString::expose_secret))?;
 
-    let dto = {
-        let entry = session
-            .entries
-            .iter_mut()
-            .find(|entry| entry.id == id)
-            .ok_or_else(|| ArcaError::not_found("Entry"))?;
-        core_entry::update_entry_with_revision_limit(
-            entry,
-            entry_patch_from_dto(data),
-            revision_limit,
-        );
-        entry_metadata_dto(entry)
-    };
-    persist_session(&session)?;
-    session.touch();
+    let mut entries = stage_entries(&session);
+    let entry = entries
+        .iter_mut()
+        .find(|entry| entry.id == id)
+        .ok_or_else(|| ArcaError::not_found("Entry"))?;
+    core_entry::update_entry_with_revision_limit(entry, entry_patch_from_dto(data), revision_limit);
+    let dto = entry_metadata_dto(entry);
+    persist_entries(&mut session, entries)?;
 
     Ok(dto)
 }
@@ -291,15 +287,15 @@ pub fn delete_entry(id: String, state: State<'_, AppState>) -> Result<(), ArcaEr
     let mut session = state.session()?;
     ensure_unlocked(&session)?;
 
-    let original_len = session.entries.len();
-    session.entries.retain(|entry| entry.id != id);
+    let mut entries = stage_entries(&session);
+    let original_len = entries.len();
+    entries.retain(|entry| entry.id != id);
 
-    if session.entries.len() == original_len {
+    if entries.len() == original_len {
         return Err(ArcaError::not_found("Entry"));
     }
 
-    persist_session(&session)?;
-    session.touch();
+    persist_entries(&mut session, entries)?;
 
     Ok(())
 }
@@ -419,8 +415,7 @@ fn update_settings_in_state(mut settings: Settings, state: &AppState) -> Result<
     {
         let mut session = state.session()?;
         if ensure_unlocked(&session).is_ok() {
-            // Atomic persistence needs a staged copy; keep it wrapped so failed saves clear copied secrets.
-            let mut staged_entries = Zeroizing::new(session.entries.clone());
+            let mut staged_entries = stage_entries(&session);
             let mut trimmed = false;
 
             for entry in staged_entries.iter_mut() {
@@ -428,9 +423,7 @@ fn update_settings_in_state(mut settings: Settings, state: &AppState) -> Result<
             }
 
             if trimmed {
-                persist_entries(&session, staged_entries.as_slice())?;
-                session.entries = std::mem::take(staged_entries.as_mut());
-                session.touch();
+                persist_entries(&mut session, staged_entries)?;
             }
         }
     }
@@ -512,15 +505,15 @@ fn validate_entry_password(password: &str) -> Result<(), ArcaError> {
     }
 }
 
-/// Persists the current in-memory entries for the active session.
-fn persist_session(session: &crate::state::SessionState) -> Result<(), ArcaError> {
-    persist_entries(session, &session.entries)
+/// Copy the entries briefly so a rejected save leaves the open session unchanged.
+fn stage_entries(session: &crate::state::SessionState) -> Zeroizing<Vec<VaultEntry>> {
+    Zeroizing::new(session.entries.clone())
 }
 
-/// Writes the provided entry set using the active vault path and master password.
+/// Publish entries only after the save returns a verified snapshot.
 fn persist_entries(
-    session: &crate::state::SessionState,
-    entries: &[VaultEntry],
+    session: &mut crate::state::SessionState,
+    mut entries: Zeroizing<Vec<VaultEntry>>,
 ) -> Result<(), ArcaError> {
     let path = session
         .vault_path
@@ -532,7 +525,25 @@ fn persist_entries(
         .as_ref()
         .ok_or_else(ArcaError::locked)?;
 
-    core_vault::save_vault(path, password.as_str(), meta, entries)?;
+    let previous = session
+        .file_snapshot
+        .as_ref()
+        .ok_or_else(|| ArcaError::new("save_failed", "Reopen the vault before saving again."))?;
+    match core_vault::save_vault_if_unchanged(path, previous, password.as_str(), meta, &entries) {
+        Ok(snapshot) => {
+            session.file_snapshot = Some(snapshot);
+            session.entries = std::mem::take(entries.as_mut());
+            session.touch();
+        }
+        Err(
+            error @ (vault_core::VaultError::SaveCommitUncertain
+            | vault_core::VaultError::ExternalFileChanged),
+        ) => {
+            session.file_snapshot = None;
+            return Err(error.into());
+        }
+        Err(error) => return Err(error.into()),
+    }
 
     Ok(())
 }
@@ -1138,26 +1149,27 @@ mod tests {
     #[test]
     fn update_settings_persistence_failure_leaves_session_and_settings_unchanged() {
         let state = AppState::default();
-        let password = test_credential("vault");
+        let password = test_vault_passphrase();
         let entry = create_entry_with_revisions(3);
         let entry_id = entry.id.clone();
         let root = unique_temp_dir();
-        let missing_parent = root.join("missing-parent").join("vault.arca");
+        fs::create_dir_all(&root).expect("create fixture directory");
+        let vault_path = root.join("vault.arca");
+        let (meta, snapshot) =
+            core_vault::create_vault_with_snapshot(&vault_path, &password, "Fixture")
+                .expect("create vault fixture");
         let original_settings = Settings {
             entry_revision_limit: DEFAULT_ENTRY_REVISION_LIMIT,
             ..Settings::default()
         };
 
         *state.settings().expect("settings lock should be available") = original_settings.clone();
-        state
-            .session()
-            .expect("session lock should be available")
-            .unlock(
-                missing_parent,
-                Zeroizing::new(password),
-                test_meta(),
-                vec![entry.clone()],
-            );
+        {
+            let mut session = state.session().expect("session lock should be available");
+            session.unlock(vault_path.clone(), password, meta, vec![entry.clone()]);
+            session.file_snapshot = Some(snapshot);
+        }
+        fs::write(&vault_path, b"external test edit").expect("write external fixture");
 
         let error = update_settings_in_state(
             Settings {
@@ -1166,9 +1178,10 @@ mod tests {
             },
             &state,
         )
-        .expect_err("persisting into a missing parent directory should fail");
+        .expect_err("saving over an external edit should fail");
 
-        assert_eq!(error.code, "io_error");
+        assert_eq!(error.code, "external_file_changed");
+        assert!(fs::read(&vault_path).is_ok_and(|bytes| bytes == b"external test edit"));
         let session = state.session().expect("session lock should be available");
         let stored_entry = session
             .entries
@@ -1181,7 +1194,6 @@ mod tests {
             *state.settings().expect("settings lock should be available"),
             original_settings
         );
-
         fs::remove_dir_all(root).expect("remove failed persistence fixture");
     }
 
@@ -1190,20 +1202,17 @@ mod tests {
         let state = AppState::default();
         let root = unique_temp_dir();
         let vault_path = root.join("revision-retention.arca");
-        let password = test_credential("vault");
-        let meta = core_vault::create_vault(&vault_path, &password, "Revision Retention")
-            .expect("create vault");
+        let password = test_vault_passphrase();
+        let (meta, snapshot) =
+            core_vault::create_vault_with_snapshot(&vault_path, &password, "Revision Retention")
+                .expect("create vault");
         let entry = create_entry_with_revisions(4);
 
-        state
-            .session()
-            .expect("session lock should be available")
-            .unlock(
-                vault_path.clone(),
-                Zeroizing::new(password.clone()),
-                meta,
-                vec![entry],
-            );
+        {
+            let mut session = state.session().expect("session lock should be available");
+            session.unlock(vault_path.clone(), password.clone(), meta, vec![entry]);
+            session.file_snapshot = Some(snapshot);
+        }
 
         update_settings_in_state(
             Settings {
@@ -1236,6 +1245,15 @@ mod tests {
         assert_eq!(persisted_entries[0].revisions.len(), 2);
 
         fs::remove_dir_all(root).expect("remove revision retention fixture");
+    }
+
+    fn test_vault_passphrase() -> Zeroizing<String> {
+        Zeroizing::new(
+            generate_password(GeneratorConfigDto::default())
+                .expect("generate fixture passphrase")
+                .expose_secret()
+                .to_owned(),
+        )
     }
 
     fn test_credential(label: &str) -> String {
