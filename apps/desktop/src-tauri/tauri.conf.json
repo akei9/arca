@@ -27,7 +27,31 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": {
+        "default-src": "'none'",
+        "script-src": "'self'",
+        "style-src": "'self'",
+        "style-src-attr": "'unsafe-inline'",
+        "font-src": "'self'",
+        "img-src": "'self'",
+        "connect-src": "ipc: http://ipc.localhost",
+        "base-uri": "'none'",
+        "form-action": "'none'",
+        "frame-ancestors": "'none'"
+      },
+      "devCsp": {
+        "default-src": "'none'",
+        "script-src": "'self'",
+        "style-src": "'self' 'unsafe-inline'",
+        "style-src-attr": "'unsafe-inline'",
+        "font-src": "'self'",
+        "img-src": "'self'",
+        "connect-src": "ipc: http://ipc.localhost ws://127.0.0.1:5173",
+        "worker-src": "blob:",
+        "base-uri": "'none'",
+        "form-action": "'none'",
+        "frame-ancestors": "'none'"
+      }
     },
     "macOSPrivateApi": true
   },
@@ -35,7 +59,10 @@
     "active": true,
     "targets": ["app", "dmg"],
     "resources": {
-      "../../../packages/vault-core/wordlists/README.md": "licenses/eff-long-wordlist.md"
+      "../../../packages/vault-core/wordlists/README.md": "licenses/eff-long-wordlist.md",
+      "licenses/fonts/bricolage-grotesque.txt": "licenses/fonts/bricolage-grotesque.txt",
+      "licenses/fonts/funnel-sans.txt": "licenses/fonts/funnel-sans.txt",
+      "licenses/fonts/jetbrains-mono.txt": "licenses/fonts/jetbrains-mono.txt"
     },
     "icon": [
       "icons/32x32.png",
