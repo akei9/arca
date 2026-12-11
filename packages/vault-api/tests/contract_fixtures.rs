@@ -21,6 +21,22 @@ fn contract_versions_match_golden_fixture() {
 }
 
 #[test]
+fn mismatched_client_protocol_versions_are_rejected() {
+    let current = ContractVersions::current();
+    assert!(current.ensure_client_protocol_supported().is_ok());
+    for version in [1, current.client_protocol_version + 1] {
+        let other = ContractVersions {
+            client_protocol_version: version,
+            ..current.clone()
+        };
+        assert_eq!(
+            other.ensure_client_protocol_supported().unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+    }
+}
+
+#[test]
 fn vault_summary_matches_golden_fixture() {
     let summary = VaultSummary::new(
         "vault.local",
@@ -228,10 +244,27 @@ fn mobile_api_error_matches_stable_golden_fixture() {
 
 #[test]
 fn capability_fixture_round_trips() {
-    let fixture: ClientCapabilities = ClientKind::BrowserExtension.granted_capabilities();
+    for (profile, file) in [
+        (ClientKind::MacosDesktopApp, "client_capabilities.json"),
+        (
+            ClientKind::BrowserExtension,
+            "browser_extension_capabilities.json",
+        ),
+    ] {
+        let fixture: ClientCapabilities = profile.granted_capabilities();
+        assert_fixture(file, &fixture);
+        assert_round_trip(file, fixture);
+    }
+}
 
-    assert_fixture("client_capabilities.json", &fixture);
-    assert_round_trip("client_capabilities.json", fixture);
+#[test]
+fn macos_desktop_adds_only_session_quick_unlock_to_desktop_grants() {
+    let expected = [
+        ClientKind::DesktopApp.capabilities(),
+        &[Capability::QuickUnlock],
+    ]
+    .concat();
+    assert_eq!(ClientKind::MacosDesktopApp.capabilities(), expected);
 }
 
 #[test]
@@ -428,7 +461,7 @@ fn browser_and_autofill_surfaces_are_strict_subsets_of_desktop_app() {
 }
 
 #[test]
-fn quick_unlock_is_secret_bearing_and_reserved_for_full_mobile_apps() {
+fn quick_unlock_is_secret_bearing_and_requires_a_full_app_with_the_grant() {
     let operations = [
         ApiOperation::IssueQuickUnlock,
         ApiOperation::LockForQuickUnlock,
@@ -452,6 +485,13 @@ fn quick_unlock_is_secret_bearing_and_reserved_for_full_mobile_apps() {
 
     for operation in operations {
         assert_eq!(operation.required_capability(), Capability::QuickUnlock);
+        for client in [
+            ClientKind::MacosDesktopApp,
+            ClientKind::IosApp,
+            ClientKind::AndroidApp,
+        ] {
+            assert!(client.require_operation(operation).is_ok());
+        }
         for client in [
             ClientKind::DesktopApp,
             ClientKind::BrowserExtension,
@@ -486,6 +526,7 @@ fn persistent_quick_unlock_is_secret_bearing_and_ios_only() {
         for client in [
             ClientKind::AndroidApp,
             ClientKind::DesktopApp,
+            ClientKind::MacosDesktopApp,
             ClientKind::BrowserExtension,
             ClientKind::IosAutofillExtension,
             ClientKind::AndroidAutofillService,

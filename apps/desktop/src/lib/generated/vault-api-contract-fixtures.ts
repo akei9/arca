@@ -28,18 +28,27 @@ export const auditFindingFixture = {
 } as const;
 
 export const clientCapabilitiesFixture = {
-  "clientKind": "browserExtension",
+  "clientKind": "macosDesktopApp",
   "capabilities": [
     "unlock",
     "readMeta",
-    "copySecret"
+    "revealSecret",
+    "copySecret",
+    "mutateEntry",
+    "createVault",
+    "changeKdf",
+    "exportPlaintext",
+    "exportKdbx",
+    "readHistory",
+    "deletePermanent",
+    "quickUnlock"
   ]
 } as const;
 
 export const contractVersionsFixture = {
   "kdbxFormatVersion": 4,
   "arcaSemanticsVersion": 1,
-  "clientProtocolVersion": 1
+  "clientProtocolVersion": 2
 } as const;
 
 export const entryMutationClearFixture = {
@@ -121,7 +130,7 @@ export const revisionViewFixture = {
 export const unsupportedFutureVersionsFixture = {
   "kdbxFormatVersion": 4,
   "arcaSemanticsVersion": 2,
-  "clientProtocolVersion": 1
+  "clientProtocolVersion": 2
 } as const;
 
 export const vaultSummaryFixture = {

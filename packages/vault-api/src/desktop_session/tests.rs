@@ -89,6 +89,43 @@ fn shortening_the_timeout_does_not_restart_the_activity_clock() {
     assert!(state.inactivity_lock_pending);
 }
 
+#[test]
+fn full_lock_rejects_an_earlier_passphrase_operation_on_the_default_profile() {
+    let (_directory, session) = inactivity_fixture();
+    let generation = session.begin_passphrase_operation().unwrap();
+    session.require_master_passphrase().unwrap();
+
+    let mut state = session.state().unwrap();
+    assert!(state.vault.is_none());
+    assert_eq!(
+        state
+            .finish_passphrase_operation(generation, None)
+            .unwrap_err()
+            .code,
+        ErrorCode::VaultLocked
+    );
+}
+
+#[test]
+fn a_committed_create_reports_that_the_vault_can_be_reopened_after_full_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("vault.kdbx");
+    let passphrase = fixture_passphrase();
+    let session = DesktopVaultSession::default();
+    let generation = session.begin_passphrase_operation().unwrap();
+    let (meta, snapshot) =
+        core_vault::create_vault_with_snapshot(&path, passphrase.expose_secret(), "Fixture")
+            .unwrap();
+    session.require_master_passphrase().unwrap();
+
+    assert!(matches!(
+        session.finish_create(generation, path.clone(), passphrase.clone(), meta, snapshot),
+        Err(DesktopSessionError::VaultCreatedButNotOpened)
+    ));
+    assert!(session.is_locked().unwrap());
+    assert_eq!(session.unlock(path, passphrase).unwrap().name, "Fixture");
+}
+
 fn inactivity_fixture() -> (tempfile::TempDir, DesktopVaultSession) {
     let directory = tempfile::tempdir().expect("create fixture directory");
     let session = DesktopVaultSession::default();
@@ -353,7 +390,7 @@ fn mapped_vault_errors_keep_filesystem_and_parser_payloads_private() {
 fn vault_error(error: DesktopSessionError) -> ApiError {
     match error {
         DesktopSessionError::Vault(error) => error,
-        DesktopSessionError::StateUnavailable => panic!("expected a vault error"),
+        error => panic!("expected a vault error, got {error}"),
     }
 }
 

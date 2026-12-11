@@ -1,9 +1,18 @@
 {
-  "clientKind": "browserExtension",
+  "clientKind": "macosDesktopApp",
   "capabilities": [
     "unlock",
     "readMeta",
-    "copySecret"
+    "revealSecret",
+    "copySecret",
+    "mutateEntry",
+    "createVault",
+    "changeKdf",
+    "exportPlaintext",
+    "exportKdbx",
+    "readHistory",
+    "deletePermanent",
+    "quickUnlock"
   ]
 }
 

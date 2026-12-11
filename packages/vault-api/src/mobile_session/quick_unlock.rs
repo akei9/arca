@@ -1,8 +1,9 @@
-use core::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use vault_core::quick_unlock::{QuickUnlockCredential as CoreCredential, SealedQuickUnlock};
+use vault_core::quick_unlock::SealedQuickUnlock;
+
+use crate::quick_unlock::{IssuedQuickUnlock, QuickUnlockCredential};
 
 use super::{
     core_vault, encrypted_vault_digest, mobile_summary, ApiError, ApiOperation, ErrorCode,
@@ -65,41 +66,6 @@ pub(super) struct QuickUnlockEnrollment {
 pub(super) struct QuickUnlockBinding {
     document: MobileDocument,
     digest: [u8; 32],
-}
-
-/// A secret transported by the native adapter only to and from protected storage.
-pub struct QuickUnlockCredential(pub(super) CoreCredential);
-
-impl QuickUnlockCredential {
-    /// Validate the length and erase the incoming transport buffer.
-    pub fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
-        CoreCredential::from_bytes(bytes).map(Self)
-    }
-
-    /// Borrow the wrapping key only for transfer to platform secure storage.
-    pub fn expose_secret(&self) -> &[u8; 32] {
-        self.0.expose_secret()
-    }
-}
-
-impl zeroize::ZeroizeOnDrop for QuickUnlockCredential {}
-
-impl fmt::Debug for QuickUnlockCredential {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, formatter)
-    }
-}
-
-impl fmt::Display for QuickUnlockCredential {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, formatter)
-    }
-}
-
-#[derive(Debug)]
-pub struct IssuedQuickUnlock {
-    pub enrollment_id: String,
-    pub credential: QuickUnlockCredential,
 }
 
 impl MobileVaultSession {

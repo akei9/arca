@@ -6,6 +6,7 @@ export type SettingsTheme = Theme | LegacyTheme;
 export type GeneratorMode = 'random' | 'passphrase' | 'pin';
 export type ClientKind =
   | 'desktopApp'
+  | 'macosDesktopApp'
   | 'browserExtension'
   | 'iosApp'
   | 'androidApp'
@@ -23,7 +24,8 @@ export type Capability =
   | 'exportPlaintext'
   | 'exportKdbx'
   | 'readHistory'
-  | 'deletePermanent';
+  | 'deletePermanent'
+  | 'quickUnlock';
 export type AuditSeverity = 'high' | 'medium' | 'low';
 export type AuditFindingKind =
   | 'weakPassword'
@@ -44,6 +46,7 @@ export type ErrorCode =
   | 'io_error'
   | 'serialization_error'
   | 'vault_locked'
+  | 'vault_created_but_not_opened'
   | 'not_found'
   | 'invalid_input'
   | 'capability_denied'
