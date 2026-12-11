@@ -13,6 +13,7 @@ name = "arca-desktop"
 path = "src/main.rs"
 
 [build-dependencies]
+cc = "1"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
@@ -28,3 +29,4 @@ tauri-plugin-dialog = "2.8.0"
 block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSEvent", "NSWindow", "block2"] }
+zeroize = "1"

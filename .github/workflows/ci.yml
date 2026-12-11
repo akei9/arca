@@ -43,6 +43,19 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
+  macos-touch-id-checks:
+    name: macOS Touch ID Checks
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - run: bash scripts/check-macos-touch-id-native.sh
+      - run: python3 -B -m unittest discover -s scripts -p 'test_macos_touch_id_provisioning.py'
+      - run: cargo test --locked -p arca-desktop touch_id::tests
+
   node-checks:
     name: Node Checks
     runs-on: ubuntu-latest

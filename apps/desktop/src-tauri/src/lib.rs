@@ -3,6 +3,8 @@ pub mod error;
 mod inactivity;
 pub mod preferences;
 pub mod state;
+#[cfg(target_os = "macos")]
+pub mod touch_id;
 
 use commands::{
     create_entry, create_vault, delete_entry, forget_recent_vault, generate_password, get_entry,
@@ -20,7 +22,16 @@ pub fn run() -> tauri::Result<()> {
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
         .manage(PreferencesState::default())
-        .setup(|app| inactivity::start(app.handle()))
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            {
+                use tauri::Manager;
+                // Keep the Keychain owner and any availability error in native state.
+                // DesktopApp stays selected until the native lifecycle hooks are wired.
+                app.manage(touch_id::TouchIdKeychain::open());
+            }
+            inactivity::start(app.handle())
+        })
         .invoke_handler(tauri::generate_handler![
             unlock_vault,
             lock_vault,
