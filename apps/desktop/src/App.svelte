@@ -262,7 +262,7 @@
   async function openAnotherVault(action: 'open' | 'create' | 'path' = 'open') {
     uiState.pendingLockAction = action;
     try {
-      await lockCurrentVault();
+      await lockCurrentVault(true);
       uiState.unlockSurface = 'two-pane';
       uiState.sealedPromptOpen = false;
     } catch {

@@ -1610,6 +1610,8 @@ body {
 .lk-switch svg { flex: 0 0 auto; }
 .lk-switch:hover { background: var(--bg-inset); color: var(--text); }
 .lk-pw { margin-top: 22px; }
+.lk-touch-id { margin-top: 16px; }
+.lk-touch-id__message { margin: 8px 0 0; color: var(--text-2); font-size: calc(12px * var(--arca-font-scale, 1)); }
 .lk-pw .unlock__field { margin-top: 0; }
 .lk-pw .unlock__field.error { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); animation: lk-shake .36s linear; }
 @keyframes lk-shake { 0%,100%{transform:translateX(0)} 20%{transform:translateX(-6px)} 40%{transform:translateX(5px)} 60%{transform:translateX(-3px)} 80%{transform:translateX(2px)} }

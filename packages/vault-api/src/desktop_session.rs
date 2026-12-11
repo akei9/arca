@@ -22,7 +22,9 @@ use crate::{
 
 mod quick_unlock;
 
-pub use quick_unlock::{DesktopQuickUnlockAttempt, IssuedQuickUnlock, QuickUnlockCredential};
+pub use quick_unlock::{
+    DesktopQuickUnlockAttempt, DesktopQuickUnlockStatus, IssuedQuickUnlock, QuickUnlockCredential,
+};
 use quick_unlock::{DesktopQuickUnlockEnrollment, DesktopQuickUnlockWindow};
 
 pub use vault_core::entry::{DEFAULT_ENTRY_REVISION_LIMIT, MAX_ENTRY_REVISION_LIMIT};
@@ -82,7 +84,7 @@ impl From<VaultError> for DesktopSessionError {
 }
 
 pub struct DesktopVaultSession {
-    client: ClientKind,
+    macos_quick_unlock: AtomicBool,
     state: Mutex<DesktopSessionState>,
     write_in_progress: AtomicBool,
     pending_native_lock: AtomicU8,
@@ -92,7 +94,7 @@ impl Default for DesktopVaultSession {
     fn default() -> Self {
         // The native signing and entitlement gate owns selection of MacosDesktopApp.
         Self {
-            client: ClientKind::DesktopApp,
+            macos_quick_unlock: AtomicBool::new(false),
             state: Mutex::default(),
             write_in_progress: AtomicBool::new(false),
             pending_native_lock: AtomicU8::new(0),
@@ -174,11 +176,11 @@ impl DesktopVaultSession {
         path: PathBuf,
         passphrase: SecretString,
     ) -> Result<VaultSummary, DesktopSessionError> {
-        self.client.require_operation(ApiOperation::UnlockVault)?;
+        self.client().require_operation(ApiOperation::UnlockVault)?;
         let generation = self.begin_passphrase_operation()?;
         let (meta, entries, snapshot) =
             core_vault::open_vault_with_snapshot(&path, passphrase.expose_secret())?;
-        let window = if self.client.allows(Capability::QuickUnlock) {
+        let window = if self.client().allows(Capability::QuickUnlock) {
             DesktopQuickUnlockWindow::start()
         } else {
             None
@@ -208,7 +210,7 @@ impl DesktopVaultSession {
         passphrase: SecretString,
         name: &str,
     ) -> Result<(), DesktopSessionError> {
-        self.client.require_operation(ApiOperation::CreateVault)?;
+        self.client().require_operation(ApiOperation::CreateVault)?;
         let generation = self.begin_passphrase_operation()?;
         let (meta, snapshot) =
             core_vault::create_vault_with_snapshot(&path, passphrase.expose_secret(), name)?;
@@ -243,7 +245,7 @@ impl DesktopVaultSession {
     }
 
     pub fn lock(&self) -> Result<(), DesktopSessionError> {
-        self.client.require_operation(ApiOperation::LockVault)?;
+        self.client().require_operation(ApiOperation::LockVault)?;
         let mut state = self.lock_state()?;
         state.inactivity_lock_pending = false;
         Ok(())
@@ -264,7 +266,7 @@ impl DesktopVaultSession {
 
     /// Fully lock and revoke re-entry on vault selection changes or an explicit passphrase requirement.
     pub fn require_master_passphrase(&self) -> Result<(), DesktopSessionError> {
-        self.client.require_operation(ApiOperation::LockVault)?;
+        self.client().require_operation(ApiOperation::LockVault)?;
         let mut state = self.state()?;
         state.retire_quick_unlock();
         state.vault = None;
@@ -282,7 +284,7 @@ impl DesktopVaultSession {
 
     /// Read native lock state without refreshing inactivity.
     pub fn is_locked(&self) -> Result<bool, DesktopSessionError> {
-        self.client
+        self.client()
             .require_operation(ApiOperation::ReadVaultSummary)?;
         let mut state = self.state()?;
         state.check_deadlines();
@@ -300,8 +302,23 @@ impl DesktopVaultSession {
         Ok(())
     }
 
+    fn client(&self) -> ClientKind {
+        if self.macos_quick_unlock.load(Ordering::Acquire) {
+            ClientKind::MacosDesktopApp
+        } else {
+            ClientKind::DesktopApp
+        }
+    }
+
+    /// The native adapter calls this after verifying the Keychain and lifecycle prerequisites.
+    /// This capability is never selected by preferences or IPC.
+    #[cfg(target_os = "macos")]
+    pub fn enable_macos_quick_unlock(&self) {
+        self.macos_quick_unlock.store(true, Ordering::Release);
+    }
+
     pub fn supports_native_quick_unlock(&self) -> bool {
-        self.client.allows(Capability::QuickUnlock)
+        self.client().allows(Capability::QuickUnlock)
     }
 
     /// Apply a native lifecycle signal without allowing a resume event to open the vault.
@@ -461,7 +478,7 @@ impl DesktopVaultSession {
         revision_limit: usize,
         timeout_minutes: Option<u64>,
     ) -> Result<(), DesktopSessionError> {
-        self.client.require_operation(ApiOperation::SaveVault)?;
+        self.client().require_operation(ApiOperation::SaveVault)?;
         let timeout = match timeout_minutes {
             None => None,
             Some(minutes @ 1..=240) => Some(Duration::from_secs(minutes * 60)),
@@ -507,7 +524,7 @@ impl DesktopVaultSession {
             &UnlockedDesktopVault,
         ) -> Result<(T, Zeroizing<Vec<VaultEntry>>), DesktopSessionError>,
     ) -> Result<T, DesktopSessionError> {
-        self.client.require_operation(operation)?;
+        self.client().require_operation(operation)?;
         let mut state = self.state()?;
         state.check_deadlines();
         let vault = state
@@ -567,7 +584,7 @@ impl DesktopVaultSession {
         operation: ApiOperation,
         access: impl FnOnce(&mut UnlockedDesktopVault) -> Result<T, DesktopSessionError>,
     ) -> Result<T, DesktopSessionError> {
-        self.client.require_operation(operation)?;
+        self.client().require_operation(operation)?;
         let mut state = self.state()?;
         state.check_deadlines();
         let vault = state

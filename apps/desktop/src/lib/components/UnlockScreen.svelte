@@ -7,12 +7,15 @@
     inspectVaultPath,
     listEntries,
     rememberCurrentVault,
+    selectUnlockVault,
     suggestPaths,
+    unlockWithTouchId,
     unlockVault,
     type EntryDto,
     type PathInspection,
     type PathSuggestion,
     type RecentVault,
+    type VaultInfo,
   } from '../ipc';
   import { primaryModifierPressed } from '../keyboard';
   import {
@@ -29,6 +32,7 @@
     vaultNameWithoutExtension,
   } from '../lock-flow';
   import { promoteRecentVault, removeRecentVault, selectRecentVault } from '../recent-vault';
+  import { unavailableTouchId, watchTouchIdStatus } from '../touch-id';
   import { vaultState } from '../stores/vault.svelte';
   import { uiState } from '../stores/ui.svelte';
   import { Lockup, Lettermark } from './brand';
@@ -57,6 +61,9 @@
   let errorMessage = $state('');
   let capsLockOn = $state(false);
   let busy = $state(false);
+  let touchId = $state(unavailableTouchId);
+  let touchIdPending = $state(false);
+  let touchIdMessage = $state('');
   let dialogOpen = $state(false);
   let pathSuggestions = $state<PathSuggestion[]>([]);
   let pathInspection = $state<PathInspection | null>(null);
@@ -112,6 +119,12 @@
   const selectedItem = $derived(menuItems[selectedIndex]);
   const canUnlock = $derived(Boolean(current?.available && password && !busy));
   const canCreate = $derived(Boolean(current && password && passwordConfirmation && !busy));
+
+  $effect(() => {
+    const path = mode === 'card' ? current?.path : undefined;
+    touchId = unavailableTouchId;
+    if (path) return watchTouchIdStatus(path, (status) => { touchId = status; });
+  });
 
   $effect(() => {
     const pathQuery = query;
@@ -280,6 +293,7 @@
 
   function clearErrorOnInput() {
     errorMessage = '';
+    touchIdMessage = '';
   }
 
   function updateCapsLock(event: KeyboardEvent) {
@@ -348,9 +362,20 @@
     });
   }
 
-  function chooseVault(vault: RecentVault) {
+  async function chooseVault(vault: RecentVault) {
+    if (busy) return;
+    busy = true;
+    try {
+      await selectUnlockVault(vault.path);
+    } catch {
+      errorMessage = 'Unable to select vault';
+      return;
+    } finally {
+      busy = false;
+    }
     clearSecrets();
     errorMessage = '';
+    touchIdMessage = '';
     creating = false;
     query = null;
     current = vault;
@@ -410,7 +435,7 @@
         return;
       }
       const inspection = await inspectVaultPath(path);
-      chooseVault({
+      await chooseVault({
         path: inspection.path,
         displayName: inspection.displayName,
         available: inspection.supportedVault,
@@ -464,12 +489,9 @@
     if (!current?.available || !canUnlock) return;
     busy = true;
     errorMessage = '';
+    touchIdMessage = '';
     try {
-      const info = await unlockVault(current.path, password);
-      const entries = await listEntries();
-      applyUnlockedState(info.name, info.path, entries, info.modifiedAt);
-      clearSecrets();
-      await rememberOpenedVault('Vault unlocked, but it could not be remembered');
+      await finishUnlock(await unlockVault(current.path, password));
     } catch (error) {
       const code = errorCode(error);
       clearSecrets();
@@ -486,6 +508,34 @@
     } finally {
       busy = false;
     }
+  }
+
+  async function submitTouchId() {
+    if (busy || !current?.available || mode !== 'card' || !touchId.canUnlock) return;
+    busy = true;
+    touchIdPending = true;
+    errorMessage = '';
+    touchIdMessage = '';
+    clearSecrets();
+    try {
+      await finishUnlock(await unlockWithTouchId(current.path));
+    } catch (error) {
+      if (errorCode(error) !== 'touch_id_cancelled') {
+        touchIdMessage = 'Touch ID could not unlock this vault. Use your master passphrase.';
+      }
+      await tick();
+      passwordInput?.focus();
+    } finally {
+      touchIdPending = false;
+      busy = false;
+    }
+  }
+
+  async function finishUnlock(info: VaultInfo) {
+    const entries = await listEntries();
+    applyUnlockedState(info.name, info.path, entries, info.modifiedAt);
+    clearSecrets();
+    await rememberOpenedVault('Vault unlocked, but it could not be remembered');
   }
 
   async function submitCreate() {
@@ -740,6 +790,15 @@
                 </div>
               </div>
             {:else}
+              {#if !creating && (touchId.canUnlock || touchIdPending)}
+                <Button class="unlock__cta lk-touch-id" variant="ghost" onclick={submitTouchId} disabled={busy}>
+                  <Icon name="fingerprint" size={17} />
+                  {touchIdPending ? 'Waiting for Touch ID…' : 'Unlock with Touch ID'}
+                </Button>
+              {/if}
+              {#if !creating && touchIdMessage}
+                <p class="lk-touch-id__message" role="status">{touchIdMessage}</p>
+              {/if}
               <div class="lk-pw">
                 <label>
                   <div class="lk-label"><span>{creating ? 'new_master_password' : 'master_password'}</span><span>argon2id · chacha20</span></div>

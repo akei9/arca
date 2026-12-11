@@ -55,6 +55,8 @@ export type ErrorCode =
   | 'external_file_changed'
   | 'save_failed'
   | 'quick_unlock_unavailable'
+  | 'touch_id_cancelled'
+  | 'touch_id_cleanup_failed'
   | 'preferences_unavailable';
 
 export interface ContractVersions {
@@ -179,6 +181,13 @@ export interface PathInspection {
   canCreate: boolean;
 }
 
+export interface TouchIdStatus {
+  available: boolean;
+  enrolled: boolean;
+  canEnroll: boolean;
+  canUnlock: boolean;
+}
+
 export interface Settings {
   autoLockTimeoutMinutes?: number | null;
   clipboardClearSeconds?: number | null;
@@ -188,6 +197,11 @@ export interface Settings {
 }
 
 interface IpcCommandMap {
+  get_touch_id_status: { args: { path: string | null }; result: TouchIdStatus };
+  set_touch_id_enabled: { args: { enabled: boolean }; result: void };
+  unlock_with_touch_id: { args: { path: string }; result: VaultInfo };
+  require_master_passphrase: { args: undefined; result: void };
+  select_unlock_vault: { args: { path: string }; result: void };
   unlock_vault: {
     args: { path: string; password: string };
     result: VaultInfo;
@@ -295,6 +309,26 @@ export function unlockVault(path: string, password: string): Promise<VaultInfo> 
 /** Locks the active vault session in the desktop backend. */
 export function lockVault(): Promise<void> {
   return invokeCommand('lock_vault');
+}
+
+export function getTouchIdStatus(path: string | null): Promise<TouchIdStatus> {
+  return invokeCommand('get_touch_id_status', { path });
+}
+
+export function setTouchIdEnabled(enabled: boolean): Promise<void> {
+  return invokeCommand('set_touch_id_enabled', { enabled });
+}
+
+export function unlockWithTouchId(path: string): Promise<VaultInfo> {
+  return invokeCommand('unlock_with_touch_id', { path });
+}
+
+export function requireMasterPassphrase(): Promise<void> {
+  return invokeCommand('require_master_passphrase');
+}
+
+export function selectUnlockVault(path: string): Promise<void> {
+  return invokeCommand('select_unlock_vault', { path });
 }
 
 /** Reads the native lock status without extending the session. */

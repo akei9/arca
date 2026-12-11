@@ -128,9 +128,10 @@ prefix, embeds the profile before signing, and verifies the finished bundle's
 signature, certificate, and entitlements. Without the profile, the workflow
 continues to produce the regular passphrase build.
 
-The Keychain adapter needs verification on a Touch ID Mac with the matching
-release-signed bundle before it is enabled in the app. Follow the signed-device
-checks in [ADR-0018](docs/adr/0018-macos-touch-id-quick-unlock.md).
+The signed app makes Touch ID available only after the native Keychain and
+lifecycle checks succeed. Before distributing a Touch ID-capable build, complete
+the signed-device checks in [ADR-0018](docs/adr/0018-macos-touch-id-quick-unlock.md)
+on a physical Mac using the same profile and signing identity as the release.
 
 ## Current Build Verification
 

@@ -22,7 +22,7 @@ impl Fixture {
         let path = directory.path().join("vault.kdbx");
         let passphrase = fixture_passphrase();
         let session = DesktopVaultSession {
-            client: ClientKind::MacosDesktopApp,
+            macos_quick_unlock: std::sync::atomic::AtomicBool::new(true),
             ..DesktopVaultSession::default()
         };
         session
@@ -66,6 +66,97 @@ impl Fixture {
         fs::copy(&self.path, &replacement).unwrap();
         fs::rename(replacement, &self.path).unwrap();
     }
+}
+
+#[test]
+fn status_and_selection_keep_only_the_selected_vaults_enrollment() {
+    let fixture = Fixture::new();
+    let session = &fixture.session;
+    fixture.authenticate();
+    assert!(session.quick_unlock_status(None).unwrap().can_enroll);
+    let issued = session.issue_quick_unlock().unwrap();
+    assert!(!session.quick_unlock_status(None).unwrap().enrolled);
+    session.confirm_quick_unlock(&issued.enrollment_id).unwrap();
+    session.lock().unwrap();
+    session
+        .observe_native_session(NativeDesktopSessionEvent::Suspended)
+        .unwrap();
+
+    let alias = fixture.directory.path().join("alias.kdbx");
+    symlink(&fixture.path, &alias).unwrap();
+    assert!(
+        session
+            .quick_unlock_status(Some(&alias))
+            .unwrap()
+            .selected_vault_enrolled
+    );
+    assert_error(
+        session.prepare_quick_unlock(&alias),
+        ErrorCode::QuickUnlockUnavailable,
+    );
+    session
+        .reconcile_quick_unlock_selection(&alias, false)
+        .unwrap();
+    let other = fixture.directory.path().join("other.kdbx");
+    session
+        .reconcile_quick_unlock_selection(&other, true)
+        .unwrap();
+    assert!(session.quick_unlock_status(None).unwrap().enrolled);
+    session
+        .reconcile_quick_unlock_selection(&other, false)
+        .unwrap();
+    assert!(!session.quick_unlock_status(None).unwrap().enrolled);
+}
+
+#[test]
+fn stale_keychain_results_cannot_retire_a_retained_enrollment() {
+    let fixture = Fixture::new();
+    let session = &fixture.session;
+    let issued = fixture.enroll();
+    session.lock().unwrap();
+    let observed = session.quick_unlock_status(Some(&fixture.path)).unwrap();
+    let attempt = session.prepare_quick_unlock(&fixture.path).unwrap();
+    session
+        .observe_native_session(NativeDesktopSessionEvent::Suspended)
+        .unwrap();
+    session
+        .observe_native_session(NativeDesktopSessionEvent::VerifiedInput)
+        .unwrap();
+
+    session
+        .revoke_missing_quick_unlock(&issued.enrollment_id, &observed)
+        .unwrap();
+    session.revoke_failed_quick_unlock_attempt(attempt).unwrap();
+    assert!(
+        session
+            .quick_unlock_status(Some(&fixture.path))
+            .unwrap()
+            .selected_vault_enrolled
+    );
+
+    let latest = session.quick_unlock_status(Some(&fixture.path)).unwrap();
+    session
+        .revoke_missing_quick_unlock(&issued.enrollment_id, &latest)
+        .unwrap();
+    assert!(
+        !session
+            .quick_unlock_status(Some(&fixture.path))
+            .unwrap()
+            .enrolled
+    );
+}
+
+#[test]
+fn forgetting_the_selected_locator_retires_enrollment_even_if_the_file_is_missing() {
+    let fixture = Fixture::new();
+    let session = &fixture.session;
+    fixture.enroll();
+    fs::remove_file(&fixture.path).unwrap();
+    session
+        .reconcile_quick_unlock_selection(&fixture.path, true)
+        .unwrap();
+    assert!(session.is_locked().unwrap());
+    assert!(!session.quick_unlock_status(None).unwrap().enrolled);
 }
 
 #[test]

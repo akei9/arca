@@ -27,6 +27,7 @@ typedef enum : uint32_t {
     ArcaKeychainDelete,
     ArcaKeychainDeleteAll,
     ArcaKeychainProbe,
+    ArcaKeychainBiometryAvailable,
 } ArcaKeychainOperation;
 
 static BOOL has_release_signature(void) {
@@ -240,7 +241,8 @@ static OSStatus keychain_operation(ArcaKeychainOperation operation, const char *
         if (@available(macOS 10.15, *)) {
             NSString *accessGroup = [NSString stringWithUTF8String:group];
             NSString *item = account == NULL ? nil : [NSString stringWithUTF8String:account];
-            if (accessGroup == nil || (item == nil && operation != ArcaKeychainDeleteAll && operation != ArcaKeychainProbe)) {
+            if (accessGroup == nil || (item == nil && operation != ArcaKeychainDeleteAll
+                && operation != ArcaKeychainProbe && operation != ArcaKeychainBiometryAvailable)) {
                 return errSecParam;
             }
             LAContext *context = [[LAContext alloc] init];
@@ -249,6 +251,11 @@ static OSStatus keychain_operation(ArcaKeychainOperation operation, const char *
             }
             context.interactionNotAllowed = operation != ArcaKeychainRead;
             context.touchIDAuthenticationAllowableReuseDuration = 0;
+            if (operation == ArcaKeychainBiometryAvailable) {
+                // Availability only. Credential authorization always happens in SecItemCopyMatching.
+                return [context canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:NULL]
+                    && context.biometryType == LABiometryTypeTouchID ? errSecSuccess : errSecNotAvailable;
+            }
             if (operation == ArcaKeychainRead) {
                 context.localizedReason = NSLocalizedString(@"unlock your vault", @"Touch ID prompt reason");
             }
@@ -281,6 +288,8 @@ static OSStatus keychain_operation(ArcaKeychainOperation operation, const char *
                     [query removeObjectForKey:(__bridge id)kSecAttrAccessible];
                     return SecItemDelete((__bridge CFDictionaryRef)query);
                 }
+                case ArcaKeychainBiometryAvailable:
+                    break;
             }
         }
         return errSecNotAvailable;
@@ -290,8 +299,9 @@ static OSStatus keychain_operation(ArcaKeychainOperation operation, const char *
 OSStatus arca_touch_id_keychain(ArcaKeychainOperation operation, const char *group, const char *account,
                               const uint8_t *input, uint8_t *output) {
     OSStatus status = keychain_operation(operation, group, account, input, output);
-    if (operation == ArcaKeychainDeleteAll && status != errSecSuccess && status != errSecItemNotFound) {
-        os_log_error(OS_LOG_DEFAULT, "Arca could not remove stale Touch ID Keychain items (OSStatus %{public}d).", status);
+    if ((operation == ArcaKeychainDeleteAll || operation == ArcaKeychainDelete)
+        && status != errSecSuccess && status != errSecItemNotFound) {
+        os_log_error(OS_LOG_DEFAULT, "Arca could not remove Touch ID Keychain items (OSStatus %{public}d).", status);
     }
     return status;
 }

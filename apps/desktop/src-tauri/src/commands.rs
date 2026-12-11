@@ -252,9 +252,13 @@ fn remember_current_vault_in_state(
 pub fn forget_recent_vault(
     path: String,
     app: AppHandle,
+    state: State<'_, AppState>,
     preferences: State<'_, PreferencesState>,
 ) -> Result<(), ArcaError> {
     let _operation = preferences.operation()?;
+    state
+        .session()
+        .reconcile_quick_unlock_selection(Path::new(&path), true)?;
     remove_recent_vault(&preferences_file_path(&app)?, Path::new(&path))
 }
 

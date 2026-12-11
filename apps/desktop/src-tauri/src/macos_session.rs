@@ -51,9 +51,9 @@ extern "C" {
     fn arca_touch_id_session_supports_fresh_input(timestamp: f64) -> bool;
 }
 
-pub(crate) fn start(app: &AppHandle) {
+pub(crate) fn start(app: &AppHandle) -> bool {
     let Some(_main_thread) = MainThreadMarker::new() else {
-        return;
+        return false;
     };
     OBSERVER.with(|slot| {
         *slot.borrow_mut() = Some(Observer {
@@ -68,6 +68,7 @@ pub(crate) fn start(app: &AppHandle) {
     if !installed {
         stop();
     }
+    installed
 }
 
 pub(crate) fn stop() {
