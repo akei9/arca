@@ -5,9 +5,6 @@
 
 static void check_instance_lock(const char *home) {
     uid_t user = geteuid();
-    const char *path = "Library/Application Support/dev.akei9.arca.touch-id/instance.lock";
-    int directory = open(home, O_RDONLY | O_DIRECTORY);
-    assert(directory >= 0);
     int owner = lock_in_home(home, user);
     assert(owner >= 0);
 
@@ -26,9 +23,25 @@ static void check_instance_lock(const char *home) {
     assert(new_owner >= 0);
     close(new_owner);
 
-    assert(unlinkat(directory, path, 0) == 0);
-    assert(symlinkat("/dev/null", directory, path) == 0);
+    int home_fd = open(home, O_RDONLY | O_DIRECTORY);
+    assert(home_fd >= 0);
+    int directory = openat(home_fd, "Library/Application Support/dev.akei9.arca.touch-id", O_RDONLY | O_DIRECTORY);
+    assert(directory >= 0);
+    close(home_fd);
+
+    assert(renameat(directory, "instance.lock", directory, "unlocked-target") == 0);
+    int direct = openat(directory, "unlocked-target", O_RDWR | O_NOFOLLOW);
+    assert(direct >= 0);
+    struct stat target;
+    assert(fstat(direct, &target) == 0 && S_ISREG(target.st_mode));
+    assert(target.st_uid == user && (target.st_mode & 0777) == 0600 && target.st_nlink == 1);
+    assert(flock(direct, LOCK_EX | LOCK_NB) == 0);
+    close(direct);
+
+    assert(symlinkat("unlocked-target", directory, "instance.lock") == 0);
     assert(lock_in_home(home, user) < 0);
+    assert(unlinkat(directory, "instance.lock", 0) == 0);
+    assert(renameat(directory, "unlocked-target", directory, "instance.lock") == 0);
     close(directory);
 }
 

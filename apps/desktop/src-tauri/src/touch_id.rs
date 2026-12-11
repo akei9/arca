@@ -6,6 +6,7 @@ use std::{
     ptr,
 };
 
+use tauri::{AppHandle, Manager};
 use vault_api::desktop_session::{IssuedQuickUnlock, QuickUnlockCredential};
 use zeroize::Zeroizing;
 
@@ -22,6 +23,7 @@ pub enum KeychainError {
     InvalidCredential,
     InvalidEnrollment,
     OperationFailed,
+    StaleItemCleanupFailed,
 }
 
 /// Owns the exclusive per-user guard. Keep this value for the app's whole run.
@@ -29,6 +31,14 @@ pub enum KeychainError {
 pub struct TouchIdKeychain {
     access_group: CString,
     _instance_guard: OwnedFd,
+}
+
+pub(crate) fn start(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // Native state becomes available once the probe and cleanup have finished.
+        app.manage(TouchIdKeychain::open());
+    });
 }
 
 impl TouchIdKeychain {
@@ -43,7 +53,8 @@ impl TouchIdKeychain {
             _instance_guard: lock_instance()?,
         };
         keychain.run(Operation::Probe)?;
-        ignore_missing(keychain.run(Operation::DeleteAll))?;
+        ignore_missing(keychain.run(Operation::DeleteAll))
+            .map_err(|_| KeychainError::StaleItemCleanupFailed)?;
         Ok(keychain)
     }
 

@@ -23,14 +23,10 @@ pub fn run() -> tauri::Result<()> {
         .manage(AppState::default())
         .manage(PreferencesState::default())
         .setup(|app| {
+            inactivity::start(app.handle())?;
             #[cfg(target_os = "macos")]
-            {
-                use tauri::Manager;
-                // Keep the Keychain owner and any availability error in native state.
-                // DesktopApp stays selected until the native lifecycle hooks are wired.
-                app.manage(touch_id::TouchIdKeychain::open());
-            }
-            inactivity::start(app.handle())
+            touch_id::start(app.handle());
+            Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             unlock_vault,

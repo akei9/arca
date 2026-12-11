@@ -74,7 +74,9 @@ def verify(directory, bundle):
         raise ValueError("The app did not embed the requested provisioning profile.")
     profile, expected = read_profile(embedded)
     tool_output("codesign", "--verify", "--deep", "--strict", f"-R={SIGNING_REQUIREMENT}", bundle)
-    signed = plistlib.loads(tool_output("codesign", "--display", "--entitlements", "-", bundle))
+    signed = plistlib.loads(
+        tool_output("codesign", "--display", "--entitlements", "-", "--xml", bundle)
+    )
     if any(signed.get(key) != value for key, value in expected.items()) or signed.get(
         "com.apple.security.get-task-allow"
     ):

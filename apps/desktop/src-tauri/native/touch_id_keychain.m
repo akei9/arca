@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <os/log.h>
 #include <pwd.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -233,8 +234,8 @@ static OSStatus inspect_item(NSMutableDictionary *query) {
     return status;
 }
 
-OSStatus arca_touch_id_keychain(ArcaKeychainOperation operation, const char *group, const char *account,
-                              const uint8_t *input, uint8_t *output) {
+static OSStatus keychain_operation(ArcaKeychainOperation operation, const char *group, const char *account,
+                                   const uint8_t *input, uint8_t *output) {
     @autoreleasepool {
         if (@available(macOS 10.15, *)) {
             NSString *accessGroup = [NSString stringWithUTF8String:group];
@@ -284,4 +285,13 @@ OSStatus arca_touch_id_keychain(ArcaKeychainOperation operation, const char *gro
         }
         return errSecNotAvailable;
     }
+}
+
+OSStatus arca_touch_id_keychain(ArcaKeychainOperation operation, const char *group, const char *account,
+                              const uint8_t *input, uint8_t *output) {
+    OSStatus status = keychain_operation(operation, group, account, input, output);
+    if (operation == ArcaKeychainDeleteAll && status != errSecSuccess && status != errSecItemNotFound) {
+        os_log_error(OS_LOG_DEFAULT, "Arca could not remove stale Touch ID Keychain items (OSStatus %{public}d).", status);
+    }
+    return status;
 }

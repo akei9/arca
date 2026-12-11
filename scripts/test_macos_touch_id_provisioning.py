@@ -43,6 +43,40 @@ class ProvisioningTest(unittest.TestCase):
                 str(directory / provisioning.PROFILE_NAME),
             )
 
+    def test_verifies_xml_entitlements_and_the_profile_signing_certificate(self):
+        expected = provisioning.release_entitlements(self.profile, self.now)
+        certificate = b"fixture certificate"
+        self.profile["DeveloperCertificates"] = [certificate]
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            bundle = directory / "Arca.app"
+            profile = directory / provisioning.PROFILE_NAME
+            embedded = bundle / "Contents" / provisioning.PROFILE_NAME
+            embedded.parent.mkdir(parents=True)
+            profile.write_bytes(b"fixture profile")
+            embedded.write_bytes(profile.read_bytes())
+
+            def codesign(*command):
+                if "--extract-certificates" in command:
+                    prefix = command[command.index("--extract-certificates") + 1]
+                    Path(f"{prefix}0").write_bytes(certificate)
+                if "--entitlements" in command:
+                    self.assertIn("--xml", command)
+                    return plistlib.dumps(expected, fmt=plistlib.FMT_XML)
+                return b""
+
+            with (
+                patch.object(provisioning, "read_profile", return_value=(self.profile, expected)),
+                patch.object(provisioning, "tool_output", side_effect=codesign) as verify_command,
+            ):
+                provisioning.verify(directory, bundle)
+                verify_command.assert_any_call(
+                    "codesign", "--display", "--entitlements", "-", "--xml", bundle
+                )
+                self.profile["DeveloperCertificates"] = [b"different certificate"]
+                with self.assertRaisesRegex(ValueError, "does not authorize the signing certificate"):
+                    provisioning.verify(directory, bundle)
+
     def test_rejects_wrong_team_expired_profile_and_device_bound_profile(self):
         invalid_top_level = {
             "TeamIdentifier": ["OTHERTEAM1"],
