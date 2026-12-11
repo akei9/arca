@@ -62,11 +62,12 @@ bool arca_touch_id_start_lifecycle(ArcaLifecycleCallback callback) {
         return false;
     }
     ArcaLifecycleObserver *observer = [ArcaLifecycleObserver new];
-    observer.callback = callback;
-    observer.workspaceTokens = [NSMutableArray array];
-    if (observer == nil || observer.workspaceTokens == nil) {
+    NSMutableArray *tokens = [NSMutableArray array];
+    if (observer == nil || tokens == nil) {
         return false;
     }
+    observer.callback = callback;
+    observer.workspaceTokens = tokens;
     lifecycleObserver = observer;
     NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
     NSNotificationCenter *workspaceCenter = workspace.notificationCenter;

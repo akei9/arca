@@ -555,8 +555,9 @@ impl DesktopVaultSession {
     fn apply_pending_native_lock(&self, state: &mut DesktopSessionState) {
         let lock = self.pending_native_lock.swap(0, Ordering::AcqRel);
         if lock != 0 {
+            let full = lock == NATIVE_FULL_LOCK || self.write_in_progress.load(Ordering::Acquire);
             state.native_session_verified = false;
-            state.lock_enrolled_vault(lock == NATIVE_FULL_LOCK);
+            state.lock_enrolled_vault(full);
             state.check_deadlines();
         }
     }

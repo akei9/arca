@@ -13,7 +13,36 @@ thread_local! {
 
 struct Observer {
     app: AppHandle,
-    last_boundary: f64,
+    boundary: InputBoundary,
+}
+
+struct InputBoundary {
+    last: f64,
+    verified: bool,
+}
+
+impl Default for InputBoundary {
+    fn default() -> Self {
+        Self {
+            last: f64::INFINITY,
+            verified: false,
+        }
+    }
+}
+
+impl InputBoundary {
+    fn cross(&mut self, uptime: f64) {
+        self.last = uptime;
+        self.verified = false;
+    }
+
+    fn verify(&mut self) {
+        self.verified = true;
+    }
+
+    fn awaits(&self, timestamp: f64) -> bool {
+        !self.verified && timestamp.is_finite() && timestamp > self.last
+    }
 }
 
 extern "C" {
@@ -29,7 +58,7 @@ pub(crate) fn start(app: &AppHandle) {
     OBSERVER.with(|slot| {
         *slot.borrow_mut() = Some(Observer {
             app: app.clone(),
-            last_boundary: f64::INFINITY,
+            boundary: InputBoundary::default(),
         });
     });
 
@@ -53,17 +82,23 @@ pub(crate) fn stop() {
     unsafe { arca_touch_id_stop_lifecycle() };
 }
 
-extern "C" fn observe(event: u32, uptime: f64) {
+fn native_event(code: u32) -> Option<NativeDesktopSessionEvent> {
     // Match the native event constants in touch_id_lifecycle.m.
-    let event = match event {
-        1 => NativeDesktopSessionEvent::Suspended,
-        2 => NativeDesktopSessionEvent::Unverified,
-        _ => return,
+    match code {
+        1 => Some(NativeDesktopSessionEvent::Suspended),
+        2 => Some(NativeDesktopSessionEvent::Unverified),
+        _ => None,
+    }
+}
+
+extern "C" fn observe(code: u32, uptime: f64) {
+    let Some(event) = native_event(code) else {
+        return;
     };
     let _ = OBSERVER.try_with(|slot| {
         let app = slot.try_borrow_mut().ok().and_then(|mut slot| {
             let observer = slot.as_mut()?;
-            observer.last_boundary = uptime;
+            observer.boundary.cross(uptime);
             Some(observer.app.clone())
         });
         if let Some(app) = app {
@@ -75,13 +110,13 @@ extern "C" fn observe(event: u32, uptime: f64) {
 }
 
 pub(crate) fn verify_from_input(session: &DesktopVaultSession, timestamp: f64) {
-    if !session.supports_native_quick_unlock() || !input_after_boundary(timestamp) {
+    if !session.supports_native_quick_unlock() || !awaits_input(timestamp) {
         return;
     }
     // SAFETY: the native call takes no pointers and releases its own copied dictionary.
     // nosemgrep: arca.no-custom-rust-unsafe
     let verified = unsafe { arca_touch_id_session_supports_fresh_input(timestamp) };
-    if !input_after_boundary(timestamp) {
+    if !awaits_input(timestamp) {
         return;
     }
     let event = if verified {
@@ -89,13 +124,59 @@ pub(crate) fn verify_from_input(session: &DesktopVaultSession, timestamp: f64) {
     } else {
         NativeDesktopSessionEvent::Unverified
     };
-    let _ = session.observe_native_session(event);
+    if session.observe_native_session(event).is_ok() && verified {
+        OBSERVER.with(|slot| {
+            if let Some(observer) = slot.borrow_mut().as_mut() {
+                observer.boundary.verify();
+            }
+        });
+    }
 }
 
-fn input_after_boundary(timestamp: f64) -> bool {
+fn awaits_input(timestamp: f64) -> bool {
     OBSERVER.with(|slot| {
         slot.borrow()
             .as_ref()
-            .is_some_and(|observer| timestamp.is_finite() && timestamp > observer.last_boundary)
+            .is_some_and(|observer| observer.boundary.awaits(timestamp))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_first_input_after_the_latest_boundary_awaits_verification() {
+        let mut boundary = InputBoundary::default();
+        assert!(!boundary.awaits(1.0));
+        assert!(!boundary.awaits(f64::INFINITY));
+
+        boundary.cross(10.0);
+        for stale in [9.5, 10.0, f64::NAN, f64::INFINITY] {
+            assert!(!boundary.awaits(stale));
+        }
+        assert!(boundary.awaits(10.5));
+
+        boundary.verify();
+        assert!(!boundary.awaits(11.0));
+
+        boundary.cross(12.0);
+        assert!(!boundary.awaits(11.5));
+        assert!(boundary.awaits(12.5));
+    }
+
+    #[test]
+    fn native_codes_never_report_verified_input() {
+        assert!(matches!(
+            native_event(1),
+            Some(NativeDesktopSessionEvent::Suspended)
+        ));
+        assert!(matches!(
+            native_event(2),
+            Some(NativeDesktopSessionEvent::Unverified)
+        ));
+        for unknown in [0, 3, u32::MAX] {
+            assert!(native_event(unknown).is_none());
+        }
+    }
 }

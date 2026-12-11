@@ -179,6 +179,27 @@ fn native_lock_queued_during_a_write_retires_enrollment_before_the_next_session_
 }
 
 #[test]
+fn routine_lock_queued_before_the_write_marker_retires_enrollment_and_keeps_the_save() {
+    let fixture = Fixture::new();
+    let session = &fixture.session;
+    fixture.enroll();
+    {
+        let mut state = session.state().unwrap();
+        session
+            .observe_native_session(NativeDesktopSessionEvent::Suspended)
+            .unwrap();
+        let _pending_write = PendingWrite::begin(&session.write_in_progress);
+        let entries = state.vault.as_ref().unwrap().stage_entries();
+        session.persist_entries(&mut state, entries).unwrap();
+        assert!(state.vault.is_none());
+        assert!(state.enrollment.is_none());
+    }
+    assert!(session.is_locked().unwrap());
+    assert!(session.take_inactivity_lock_notification().unwrap());
+    assert!(session.quick_unlock_enrollment_id().unwrap().is_none());
+}
+
+#[test]
 fn desktop_profile_without_the_native_grant_denies_every_quick_unlock_action() {
     let fixture = Fixture::new();
     let issued = fixture.enroll();

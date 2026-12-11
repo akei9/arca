@@ -17,7 +17,7 @@ fn main() {
             .files(sources)
             .flag("-fobjc-arc")
             .warnings_into_errors(true)
-            .compile("arca_touch_id_keychain");
+            .compile("arca_touch_id");
     }
     tauri_build::build();
 }
