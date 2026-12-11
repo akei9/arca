@@ -1,6 +1,8 @@
 pub mod commands;
 pub mod error;
 mod inactivity;
+#[cfg(target_os = "macos")]
+mod macos_session;
 pub mod preferences;
 pub mod state;
 #[cfg(target_os = "macos")]
@@ -25,7 +27,10 @@ pub fn run() -> tauri::Result<()> {
         .setup(|app| {
             inactivity::start(app.handle())?;
             #[cfg(target_os = "macos")]
-            touch_id::start(app.handle());
+            {
+                macos_session::start(app.handle());
+                touch_id::start(app.handle());
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -54,6 +59,8 @@ pub fn run() -> tauri::Result<()> {
         .build(tauri::generate_context!())?
         .run(|_, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                #[cfg(target_os = "macos")]
+                macos_session::stop();
                 inactivity::stop();
             }
         });

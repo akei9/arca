@@ -5,8 +5,8 @@
 //! the session. Desktop file operations use the checked save APIs in `vault-core`.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 use vault_core::entry as core_entry;
@@ -28,6 +28,17 @@ use quick_unlock::{DesktopQuickUnlockEnrollment, DesktopQuickUnlockWindow};
 pub use vault_core::entry::{DEFAULT_ENTRY_REVISION_LIMIT, MAX_ENTRY_REVISION_LIMIT};
 
 pub const DEFAULT_AUTO_LOCK_TIMEOUT_MINUTES: u64 = 15;
+
+/// Trusted native observations. Workspace or distributed notifications alone cannot verify input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NativeDesktopSessionEvent {
+    Suspended,
+    Unverified,
+    VerifiedInput,
+}
+
+const NATIVE_ROUTINE_LOCK: u8 = 1;
+const NATIVE_FULL_LOCK: u8 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DesktopSessionError {
@@ -74,6 +85,7 @@ pub struct DesktopVaultSession {
     client: ClientKind,
     state: Mutex<DesktopSessionState>,
     write_in_progress: AtomicBool,
+    pending_native_lock: AtomicU8,
 }
 
 impl Default for DesktopVaultSession {
@@ -83,6 +95,7 @@ impl Default for DesktopVaultSession {
             client: ClientKind::DesktopApp,
             state: Mutex::default(),
             write_in_progress: AtomicBool::new(false),
+            pending_native_lock: AtomicU8::new(0),
         }
     }
 }
@@ -94,6 +107,7 @@ struct DesktopSessionState {
     generation: u64,
     quick_unlock_window: Option<DesktopQuickUnlockWindow>,
     enrollment: Option<DesktopQuickUnlockEnrollment>,
+    native_session_verified: bool,
 }
 
 impl Default for DesktopSessionState {
@@ -105,6 +119,7 @@ impl Default for DesktopSessionState {
             generation: 0,
             quick_unlock_window: None,
             enrollment: None,
+            native_session_verified: false,
         }
     }
 }
@@ -281,6 +296,40 @@ impl DesktopVaultSession {
         state.check_deadlines_at(now);
         if let Some(now) = now {
             state.record_native_activity(now);
+        }
+        Ok(())
+    }
+
+    pub fn supports_native_quick_unlock(&self) -> bool {
+        self.client.allows(Capability::QuickUnlock)
+    }
+
+    /// Apply a native lifecycle signal without allowing a resume event to open the vault.
+    pub fn observe_native_session(
+        &self,
+        event: NativeDesktopSessionEvent,
+    ) -> Result<(), DesktopSessionError> {
+        if event == NativeDesktopSessionEvent::VerifiedInput {
+            let mut state = self.state()?;
+            state.check_deadlines();
+            state.native_session_verified = true;
+            return Ok(());
+        }
+
+        let full = event == NativeDesktopSessionEvent::Unverified
+            || self.write_in_progress.load(Ordering::Acquire);
+        let lock = if full {
+            NATIVE_FULL_LOCK
+        } else {
+            NATIVE_ROUTINE_LOCK
+        };
+        // A notification can arrive while a disk write holds the mutex. Publish the
+        // strongest pending lock now and apply it before the next session operation.
+        self.pending_native_lock.fetch_max(lock, Ordering::AcqRel);
+        match self.state.try_lock() {
+            Ok(mut state) => self.apply_pending_native_lock(&mut state),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Poisoned(_)) => return Err(DesktopSessionError::StateUnavailable),
         }
         Ok(())
     }
@@ -481,6 +530,7 @@ impl DesktopVaultSession {
             .as_mut()
             .ok_or_else(|| ApiError::stable(ErrorCode::VaultLocked))?;
         let result = vault.persist_entries(entries);
+        self.apply_pending_native_lock(state);
         let now = monotonic_now();
         if state.quick_unlock_window.is_some()
             && (result.is_err() || now.is_none_or(|now| state.inactivity_is_due(now)))
@@ -494,9 +544,22 @@ impl DesktopVaultSession {
     }
 
     fn state(&self) -> Result<MutexGuard<'_, DesktopSessionState>, DesktopSessionError> {
-        self.state
+        let mut state = self
+            .state
             .lock()
-            .map_err(|_| DesktopSessionError::StateUnavailable)
+            .map_err(|_| DesktopSessionError::StateUnavailable)?;
+        self.apply_pending_native_lock(&mut state);
+        Ok(state)
+    }
+
+    fn apply_pending_native_lock(&self, state: &mut DesktopSessionState) {
+        let lock = self.pending_native_lock.swap(0, Ordering::AcqRel);
+        if lock != 0 {
+            let full = lock == NATIVE_FULL_LOCK || self.write_in_progress.load(Ordering::Acquire);
+            state.native_session_verified = false;
+            state.lock_enrolled_vault(full);
+            state.check_deadlines();
+        }
     }
 
     fn with_unlocked<T>(

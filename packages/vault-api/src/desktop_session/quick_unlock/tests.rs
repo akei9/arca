@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::UNIX_EPOCH;
 
 use super::*;
-use crate::desktop_session::PendingWrite;
+use crate::desktop_session::{NativeDesktopSessionEvent, PendingWrite};
 use crate::{generate_secret, ClientKind, CreateEntryRequest, GeneratorParams};
 
 struct Fixture {
@@ -25,6 +25,9 @@ impl Fixture {
             client: ClientKind::MacosDesktopApp,
             ..DesktopVaultSession::default()
         };
+        session
+            .observe_native_session(NativeDesktopSessionEvent::VerifiedInput)
+            .unwrap();
         session
             .create(path.clone(), passphrase.clone(), "Fixture")
             .unwrap();
@@ -63,6 +66,137 @@ impl Fixture {
         fs::copy(&self.path, &replacement).unwrap();
         fs::rename(replacement, &self.path).unwrap();
     }
+}
+
+#[test]
+fn native_suspend_seals_the_vault_and_requires_fresh_input_and_a_fresh_attempt() {
+    let fixture = Fixture::new();
+    let session = &fixture.session;
+    let issued = fixture.enroll();
+    session
+        .observe_native_session(NativeDesktopSessionEvent::Suspended)
+        .unwrap();
+    assert!(session.is_locked().unwrap());
+    assert!(session.take_inactivity_lock_notification().unwrap());
+    assert_eq!(
+        session.quick_unlock_enrollment_id().unwrap().as_deref(),
+        Some(issued.enrollment_id.as_str())
+    );
+    assert_error(
+        session.prepare_quick_unlock(&fixture.path),
+        ErrorCode::QuickUnlockUnavailable,
+    );
+
+    session
+        .observe_native_session(NativeDesktopSessionEvent::VerifiedInput)
+        .unwrap();
+    assert!(session.is_locked().unwrap());
+    let (attempt, staged) = stage_unlock(&fixture, &issued);
+    // A native lock during the final verification invalidates even authenticated contents.
+    assert_error(
+        session.finish_quick_unlock(&attempt, Ok(staged), |path, snapshot| {
+            session
+                .observe_native_session(NativeDesktopSessionEvent::Suspended)
+                .unwrap();
+            session
+                .observe_native_session(NativeDesktopSessionEvent::VerifiedInput)
+                .unwrap();
+            snapshot_matches(path, snapshot)
+        }),
+        ErrorCode::QuickUnlockUnavailable,
+    );
+    assert!(session.is_locked().unwrap());
+    fixture.redeem(&issued).unwrap();
+}
+
+#[test]
+fn unverified_native_session_fully_locks_an_enrolled_passphrase_session() {
+    let fixture = Fixture::new();
+    let session = &fixture.session;
+    let issued = fixture.enroll();
+    session
+        .observe_native_session(NativeDesktopSessionEvent::Unverified)
+        .unwrap();
+    assert!(session.is_locked().unwrap());
+    assert!(session.take_inactivity_lock_notification().unwrap());
+    assert!(session.quick_unlock_enrollment_id().unwrap().is_none());
+    session
+        .observe_native_session(NativeDesktopSessionEvent::VerifiedInput)
+        .unwrap();
+    assert_error(fixture.redeem(&issued), ErrorCode::QuickUnlockUnavailable);
+}
+
+#[test]
+fn native_suspend_cancels_pending_enrollment_without_locking_the_passphrase_session() {
+    let fixture = Fixture::new();
+    let session = &fixture.session;
+    fixture.authenticate();
+    session
+        .observe_native_session(NativeDesktopSessionEvent::Suspended)
+        .unwrap();
+    assert_error(
+        session.issue_quick_unlock(),
+        ErrorCode::QuickUnlockUnavailable,
+    );
+    session
+        .observe_native_session(NativeDesktopSessionEvent::VerifiedInput)
+        .unwrap();
+    let issued = session.issue_quick_unlock().unwrap();
+
+    session
+        .observe_native_session(NativeDesktopSessionEvent::Suspended)
+        .unwrap();
+    session
+        .observe_native_session(NativeDesktopSessionEvent::VerifiedInput)
+        .unwrap();
+    assert_error(
+        session.confirm_quick_unlock(&issued.enrollment_id),
+        ErrorCode::QuickUnlockUnavailable,
+    );
+    assert!(!session.is_locked().unwrap());
+    assert!(!session.take_inactivity_lock_notification().unwrap());
+}
+
+#[test]
+fn native_lock_queued_during_a_write_retires_enrollment_before_the_next_session_access() {
+    let fixture = Fixture::new();
+    let session = &fixture.session;
+    fixture.enroll();
+    {
+        let state = session.state().unwrap();
+        let _pending_write = PendingWrite::begin(&session.write_in_progress);
+        session
+            .observe_native_session(NativeDesktopSessionEvent::Suspended)
+            .unwrap();
+        assert!(state.vault.is_some());
+    }
+    // A later routine signal cannot downgrade the queued full lock.
+    session
+        .observe_native_session(NativeDesktopSessionEvent::Suspended)
+        .unwrap();
+    assert!(session.is_locked().unwrap());
+    assert!(session.quick_unlock_enrollment_id().unwrap().is_none());
+}
+
+#[test]
+fn routine_lock_queued_before_the_write_marker_retires_enrollment_and_keeps_the_save() {
+    let fixture = Fixture::new();
+    let session = &fixture.session;
+    fixture.enroll();
+    {
+        let mut state = session.state().unwrap();
+        session
+            .observe_native_session(NativeDesktopSessionEvent::Suspended)
+            .unwrap();
+        let _pending_write = PendingWrite::begin(&session.write_in_progress);
+        let entries = state.vault.as_ref().unwrap().stage_entries();
+        session.persist_entries(&mut state, entries).unwrap();
+        assert!(state.vault.is_none());
+        assert!(state.enrollment.is_none());
+    }
+    assert!(session.is_locked().unwrap());
+    assert!(session.take_inactivity_lock_notification().unwrap());
+    assert!(session.quick_unlock_enrollment_id().unwrap().is_none());
 }
 
 #[test]
