@@ -113,7 +113,10 @@ impl DesktopVaultSession {
             .require_operation(ApiOperation::IssueQuickUnlock)?;
         let mut state = self.state()?;
         state.check_deadlines();
-        if state.quick_unlock_window.is_none() || state.enrollment.is_some() {
+        if !state.native_session_verified
+            || state.quick_unlock_window.is_none()
+            || state.enrollment.is_some()
+        {
             return Err(unavailable());
         }
         let vault = state.vault.as_ref().ok_or_else(unavailable)?;
@@ -129,7 +132,11 @@ impl DesktopVaultSession {
             registration: vault.registration,
         };
         state.check_deadlines();
-        if state.quick_unlock_window.is_none() || state.vault.is_none() {
+        self.apply_pending_native_lock(&mut state);
+        if !state.native_session_verified
+            || state.quick_unlock_window.is_none()
+            || state.vault.is_none()
+        {
             return Err(unavailable());
         }
         state.enrollment = Some(DesktopQuickUnlockEnrollment {
@@ -186,7 +193,7 @@ impl DesktopVaultSession {
         let attempt = {
             let mut state = self.state()?;
             state.check_deadlines();
-            if state.vault.is_some() {
+            if !state.native_session_verified || state.vault.is_some() {
                 return Err(unavailable());
             }
             let enrollment = state
@@ -297,6 +304,8 @@ impl DesktopVaultSession {
                     opened_with_quick_unlock: true,
                 };
                 let summary = vault.summary();
+                self.apply_pending_native_lock(&mut state);
+                state.current_attempt(attempt)?;
                 state.advance_generation();
                 state.inactivity_lock_pending = false;
                 state.vault = Some(vault);
@@ -363,6 +372,24 @@ impl DesktopSessionState {
         }
     }
 
+    pub(super) fn lock_enrolled_vault(&mut self, full: bool) {
+        let Some(enrollment) = &self.enrollment else {
+            return;
+        };
+        if !enrollment.active {
+            self.retire_quick_unlock();
+            return;
+        }
+        let was_open = self.vault.is_some();
+        if full {
+            self.retire_quick_unlock();
+            self.vault = None;
+        } else {
+            self.routine_lock();
+        }
+        self.inactivity_lock_pending |= was_open;
+    }
+
     pub(super) fn expire_quick_unlock(&mut self, now: Option<ClockSample>) {
         if self
             .quick_unlock_window
@@ -403,6 +430,9 @@ impl DesktopSessionState {
         &self,
         enrollment_id: &str,
     ) -> Result<(&UnlockedDesktopVault, &DesktopQuickUnlockEnrollment), DesktopSessionError> {
+        if !self.native_session_verified {
+            return Err(unavailable());
+        }
         let vault = self.vault.as_ref().ok_or_else(unavailable)?;
         let enrollment = self
             .enrollment
@@ -419,7 +449,10 @@ impl DesktopSessionState {
         &self,
         attempt: &DesktopQuickUnlockAttempt,
     ) -> Result<&DesktopQuickUnlockEnrollment, DesktopSessionError> {
-        if self.vault.is_some() || self.generation != attempt.generation {
+        if !self.native_session_verified
+            || self.vault.is_some()
+            || self.generation != attempt.generation
+        {
             return Err(unavailable());
         }
         self.enrollment

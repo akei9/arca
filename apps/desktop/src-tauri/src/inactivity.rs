@@ -44,7 +44,7 @@ mod macos {
 
     use block2::RcBlock;
     use objc2::{rc::Retained, runtime::AnyObject, MainThreadMarker};
-    use objc2_app_kit::{NSEvent, NSEventMask};
+    use objc2_app_kit::{NSEvent, NSEventMask, NSEventType};
 
     use super::*;
 
@@ -79,12 +79,24 @@ mod macos {
             if let Some(main_thread) = MainThreadMarker::new() {
                 // SAFETY: AppKit provides a live NSEvent for the duration of this callback.
                 // nosemgrep: arca.no-custom-rust-unsafe
-                let native_window = unsafe { event.as_ref() }.window(main_thread);
+                let native_event = unsafe { event.as_ref() };
+                let native_window = native_event.window(main_thread);
                 let event_window = native_window
                     .as_ref()
                     .map(|window| Retained::as_ptr(window) as usize);
                 if event_window == Some(window_address) {
-                    let _ = app.state::<AppState>().session().record_native_activity();
+                    let state = app.state::<AppState>();
+                    let session = state.session();
+                    if matches!(
+                        native_event.r#type(),
+                        NSEventType::KeyDown
+                            | NSEventType::LeftMouseDown
+                            | NSEventType::RightMouseDown
+                            | NSEventType::OtherMouseDown
+                    ) {
+                        crate::macos_session::verify_from_input(session, native_event.timestamp());
+                    }
+                    let _ = session.record_native_activity();
                 }
             }
             event.as_ptr()

@@ -6,6 +6,28 @@ use super::*;
 use crate::{generate_secret, GeneratorParams};
 
 #[test]
+fn native_session_signals_leave_passphrase_only_vaults_on_their_inactivity_policy() {
+    let (_directory, session) = inactivity_fixture();
+    session
+        .apply_settings(DEFAULT_ENTRY_REVISION_LIMIT, None)
+        .unwrap();
+    for event in [
+        NativeDesktopSessionEvent::Suspended,
+        NativeDesktopSessionEvent::Unverified,
+    ] {
+        session.observe_native_session(event).unwrap();
+        assert!(!session.is_locked().unwrap());
+        assert!(!session.take_inactivity_lock_notification().unwrap());
+    }
+    session.state().unwrap().inactivity_timeout = Some(Duration::ZERO);
+    session
+        .observe_native_session(NativeDesktopSessionEvent::Suspended)
+        .unwrap();
+    assert!(session.is_locked().unwrap());
+    assert!(session.take_inactivity_lock_notification().unwrap());
+}
+
+#[test]
 fn vault_reads_never_advance_the_activity_clock_and_expired_access_locks() {
     let (_directory, session) = inactivity_fixture();
     let last_native_activity = session
