@@ -94,6 +94,7 @@ name = "arca-desktop"
 version = "0.1.0"
 dependencies = [
  "block2",
+ "cc",
  "objc2",
  "objc2-app-kit",
  "serde",
@@ -104,6 +105,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tokio",
  "vault-api",
+ "zeroize",
 ]
 
 [[package]]

@@ -116,6 +116,22 @@ The build produces a signed, notarized `.dmg` (`bundle.targets` includes
 Finally, verify Gatekeeper on a clean macOS account, and only then publish the
 release.
 
+### Preparing Touch ID provisioning
+
+To package the macOS Keychain adapter with its restricted entitlement, add
+`APPLE_TOUCH_ID_PROVISIONING_PROFILE` to the same release environment. Its value
+is the base64-encoded Developer ID distribution provisioning profile for the
+explicit `dev.akei9.arca` App ID on the Arca release team. The profile must
+authorize the current Developer ID Application certificate and the app's Keychain
+access group. The build derives the app-specific group from the registered App ID
+prefix, embeds the profile before signing, and verifies the finished bundle's
+signature, certificate, and entitlements. Without the profile, the workflow
+continues to produce the regular passphrase build.
+
+The Keychain adapter needs verification on a Touch ID Mac with the matching
+release-signed bundle before it is enabled in the app. Follow the signed-device
+checks in [ADR-0018](docs/adr/0018-macos-touch-id-quick-unlock.md).
+
 ## Current Build Verification
 
 Last verified via the release workflow (tag `v0.1.0-rc.4`, 2026-08-22):

@@ -24,7 +24,7 @@ concurrency:
 jobs:
   macos:
     name: macOS (Apple Silicon)
-    runs-on: macos-14
+    runs-on: macos-15
     environment: release
     env:
       # Exposed at job level so the certificate-import step can gate on it.
@@ -81,12 +81,32 @@ jobs:
           rm -f "$CERT_PATH"
 
       - name: Build desktop bundle
+        shell: bash
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: pnpm --filter @arca/desktop tauri build
+          APPLE_TOUCH_ID_PROVISIONING_PROFILE: ${{ secrets.APPLE_TOUCH_ID_PROVISIONING_PROFILE }}
+        run: |
+          if [[ -z "$APPLE_TOUCH_ID_PROVISIONING_PROFILE" ]]; then
+            pnpm --filter @arca/desktop tauri build
+            exit
+          fi
+          if [[ -z "$APPLE_CERTIFICATE" || -z "$APPLE_SIGNING_IDENTITY" ]]; then
+            echo "Touch ID provisioning requires a Developer ID signing certificate and identity." >&2
+            exit 1
+          fi
+          umask 077
+          profile_dir=$(mktemp -d "$RUNNER_TEMP/arca-touch-id.XXXXXX")
+          trap 'rm -rf "$profile_dir"' EXIT
+          printf '%s' "$APPLE_TOUCH_ID_PROVISIONING_PROFILE" |
+            base64 --decode > "$profile_dir/embedded.provisionprofile"
+          unset APPLE_TOUCH_ID_PROVISIONING_PROFILE
+          python3 scripts/macos_touch_id_provisioning.py "$profile_dir"
+          pnpm --filter @arca/desktop tauri build --config "$profile_dir/tauri.touch-id.conf.json"
+          python3 scripts/macos_touch_id_provisioning.py "$profile_dir" \
+            --verify-bundle target/release/bundle/macos/Arca.app
 
       - name: Notarize and staple the DMG
         if: ${{ env.APPLE_CERTIFICATE != '' }}
