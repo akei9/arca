@@ -155,14 +155,13 @@ impl TouchId {
     ) -> Result<(), ArcaError> {
         if let Some(id) = stored.as_deref() {
             if session.quick_unlock_enrollment_id()?.as_deref() != Some(id) {
-                let result = self.keychain.delete(id);
-                *stored = None;
-                result.map_err(|_| {
+                self.keychain.delete(id).map_err(|_| {
                     ArcaError::new(
                         "touch_id_cleanup_failed",
                         "Arca disabled Touch ID but could not remove its Keychain item.",
                     )
                 })?;
+                *stored = None;
             }
         }
         Ok(())

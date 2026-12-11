@@ -320,7 +320,7 @@
   }
 
   function forgetCurrentVault() {
-    if (!current) return;
+    if (busy || !current) return;
     openPathPrompt(current.path);
     confirmForgetPath = current.path;
   }
@@ -385,6 +385,7 @@
   }
 
   function beginCreation(path: string, displayName = vaultDisplayName(path)) {
+    if (busy) return;
     previousCurrent = creating ? previousCurrent : current;
     clearSecrets();
     errorMessage = '';
@@ -419,6 +420,7 @@
   }
 
   async function openNativeVault() {
+    if (busy) return;
     const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     clearSecrets();
     errorMessage = '';
@@ -450,6 +452,7 @@
   }
 
   async function saveNativeVault() {
+    if (busy) return;
     const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     clearSecrets();
     errorMessage = '';
@@ -585,6 +588,7 @@
   }
 
   async function confirmForget(path: string) {
+    if (busy) return;
     busy = true;
     errorMessage = '';
     try {
@@ -605,6 +609,7 @@
   }
 
   function requestForget(path: string) {
+    if (busy) return;
     confirmForgetPath = path;
   }
 
@@ -672,6 +677,7 @@
                 bind:this={pathInput}
                 bind:value={query}
                 aria-label="vault path"
+                readonly={busy}
                 aria-controls="vault-path-menu"
                 aria-expanded="true"
                 aria-activedescendant={selectedItem?.id}
@@ -680,7 +686,7 @@
               />
               <Kbd value="esc" />
             </div>
-            <div id="vault-path-menu" class="lk-menu" role="listbox" aria-label="Vault path results">
+            <div id="vault-path-menu" class="lk-menu" role="listbox" aria-label="Vault path results" aria-busy={busy}>
               <div class="lk-plist">
                 {#if pathInspection?.canCreate}
                   <button
@@ -688,6 +694,7 @@
                     type="button"
                     role="option"
                     aria-selected={selectedItem?.id === `create:${pathInspection.path}`}
+                    disabled={busy}
                     class:selected={selectedItem?.id === `create:${pathInspection.path}`}
                     class="lk-prow"
                     onmouseenter={() => (selectedIndex = menuItems.findIndex((item) => item.id === `create:${pathInspection?.path}`))}
@@ -706,13 +713,14 @@
                     {#if confirmForgetPath === vault.path}
                       <div class="lk-pconfirm" role="alert">
                         <span>forget <b>{vault.displayName}</b>?<small>removed from recents only · vault file stays on disk</small></span>
-                        <Button size="xs" variant="bare" onclick={() => (confirmForgetPath = null)}>keep</Button>
-                        <Button size="xs" variant="danger" onclick={() => void confirmForget(vault.path)}>forget</Button>
+                        <Button size="xs" variant="bare" disabled={busy} onclick={() => (confirmForgetPath = null)}>keep</Button>
+                        <Button size="xs" variant="danger" disabled={busy} onclick={() => void confirmForget(vault.path)}>forget</Button>
                       </div>
                     {:else}
                       <div
                         id={itemId}
                         role="option"
+                        aria-disabled={busy}
                         tabindex="-1"
                         aria-selected={selectedItem?.id === itemId}
                         class:selected={selectedItem?.id === itemId}
@@ -723,7 +731,7 @@
                       >
                         <b class="lk-vault-dot">●</b>
                         <span>{vault.displayName}<small>{parentPath(vault.path)}</small></span>
-                        <span class="lk-prow__tail"><em>{vault.available ? relativeRecency(vault.lastOpenedAt) : 'unavailable'}</em><button type="button" onmousedown={(event) => event.stopPropagation()} onclick={(event) => { event.stopPropagation(); requestForget(vault.path); }}>forget</button></span>
+                        <span class="lk-prow__tail"><em>{vault.available ? relativeRecency(vault.lastOpenedAt) : 'unavailable'}</em><button type="button" disabled={busy} onmousedown={(event) => event.stopPropagation()} onclick={(event) => { event.stopPropagation(); requestForget(vault.path); }}>forget</button></span>
                       </div>
                     {/if}
                   {/each}
@@ -738,8 +746,8 @@
                     type="button"
                     role="option"
                     aria-selected={selectedItem?.id === itemId}
-                    aria-disabled={suggestion.kind === 'file' && !suggestion.vaultCandidate}
-                    disabled={suggestion.kind === 'file' && !suggestion.vaultCandidate}
+                    aria-disabled={busy || (suggestion.kind === 'file' && !suggestion.vaultCandidate)}
+                    disabled={busy || (suggestion.kind === 'file' && !suggestion.vaultCandidate)}
                     class:selected={selectedItem?.id === itemId}
                     class="lk-prow"
                     onmouseenter={() => { if (suggestionIndex >= 0) selectedIndex = suggestionIndex; }}
@@ -757,8 +765,8 @@
                 {/each}
               </div>
               <div class="lk-pgui">
-                <button type="button" class="lk-mi" onmousedown={(event) => event.preventDefault()} onclick={() => void openNativeVault()}><Icon name="vault" size={13} /> open vault file…</button>
-                <button type="button" class="lk-mi" onmousedown={(event) => event.preventDefault()} onclick={() => void saveNativeVault()}><Icon name="plus" size={13} /> create new vault</button>
+                <button type="button" class="lk-mi" disabled={busy} onmousedown={(event) => event.preventDefault()} onclick={() => void openNativeVault()}><Icon name="vault" size={13} /> open vault file…</button>
+                <button type="button" class="lk-mi" disabled={busy} onmousedown={(event) => event.preventDefault()} onclick={() => void saveNativeVault()}><Icon name="plus" size={13} /> create new vault</button>
               </div>
             </div>
           </div>

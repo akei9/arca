@@ -160,6 +160,32 @@ fn forgetting_the_selected_locator_retires_enrollment_even_if_the_file_is_missin
 }
 
 #[test]
+fn forgetting_the_canonical_recent_retires_an_alias_enrollment_when_the_target_is_missing() {
+    let fixture = Fixture::new();
+    let session = &fixture.session;
+    let canonical = fixture.path.canonicalize().unwrap();
+    let alias = fixture.directory.path().join("alias.kdbx");
+    symlink(&fixture.path, &alias).unwrap();
+    session.lock().unwrap();
+    session.unlock(alias, fixture.passphrase.clone()).unwrap();
+    let issued = session.issue_quick_unlock().unwrap();
+    session.confirm_quick_unlock(&issued.enrollment_id).unwrap();
+    fs::remove_file(&canonical).unwrap();
+
+    let other = fixture.directory.path().join("unrelated-missing.kdbx");
+    session
+        .reconcile_quick_unlock_selection(&other, true)
+        .unwrap();
+    assert!(session.quick_unlock_status(None).unwrap().enrolled);
+
+    session
+        .reconcile_quick_unlock_selection(&canonical, true)
+        .unwrap();
+    assert!(session.is_locked().unwrap());
+    assert!(!session.quick_unlock_status(None).unwrap().enrolled);
+}
+
+#[test]
 fn native_suspend_seals_the_vault_and_requires_fresh_input_and_a_fresh_attempt() {
     let fixture = Fixture::new();
     let session = &fixture.session;

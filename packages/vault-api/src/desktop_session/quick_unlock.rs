@@ -196,9 +196,9 @@ impl DesktopVaultSession {
         let mut state = self.state()?;
         state.check_deadlines();
         if let Some(enrollment) = &state.enrollment {
-            let same_vault = canonical.as_deref()
-                == Some(enrollment.binding.snapshot.canonical_path())
-                || (forgetting && path == enrollment.binding.locator);
+            let bound_path = enrollment.binding.snapshot.canonical_path();
+            let same_vault = canonical.as_deref() == Some(bound_path)
+                || (forgetting && (path == bound_path || path == enrollment.binding.locator));
             if same_vault == forgetting {
                 state.lock_enrolled_vault(true);
             }
