@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import type { Settings } from '../../ipc';
+  import { setTouchIdEnabled, type Settings } from '../../ipc';
   import {
     primaryModifierAriaKey,
     primaryModifierLabel,
@@ -14,7 +14,8 @@
     RELEASE_THEME_OPTIONS,
     SETTINGS_LIMITS,
   } from '../../settings';
-  import { lockCurrentVault } from '../../session';
+  import { lockCurrentVault, syncNativeVaultLock } from '../../session';
+  import { unavailableTouchId, watchTouchIdStatus } from '../../touch-id';
   import {
     loadRuntimeSettings,
     runtimeSettings,
@@ -34,6 +35,8 @@
   let busy = $state(false);
   let loaded = $state(false);
   let errorMessage = $state('');
+  let touchId = $state(unavailableTouchId);
+  let touchIdPending = $state(false);
 
   const autoLockValue = $derived(autoLockEnabled ? String(autoLockMinutes) : 'never');
   const clipboardValue = $derived(String(clipboardSeconds));
@@ -174,7 +177,26 @@
     await saveSettings();
   }
 
-  async function lockNow() {
+  $effect(() => {
+    if (!touchIdPending) return watchTouchIdStatus(null, (status) => { touchId = status; });
+  });
+
+  async function changeTouchId(enabled: boolean) {
+    if (busy || touchIdPending) return;
+    touchIdPending = true;
+    errorMessage = '';
+    try {
+      await setTouchIdEnabled(enabled);
+      await syncNativeVaultLock();
+    } catch (error) {
+      errorMessage = messageFromError(error);
+      await syncNativeVaultLock();
+    } finally {
+      touchIdPending = false;
+    }
+  }
+
+  async function lockNow(requirePassphrase = false) {
     if (busy) {
       return;
     }
@@ -183,7 +205,7 @@
     errorMessage = '';
 
     try {
-      await lockCurrentVault();
+      await lockCurrentVault(requirePassphrase);
     } catch (error) {
       errorMessage = messageFromError(error);
     } finally {
@@ -367,6 +389,24 @@
     <div class="set-group">
       <div class="set-group__title">security</div>
 
+      {#if touchId.available || touchId.enrolled}
+        <div class="set-row">
+          <div class="set-row__k">
+            Touch ID
+            <small>
+              {touchId.enrolled || touchId.canEnroll
+                ? 'Use Touch ID for up to 8 hours after entering your master passphrase, or until you quit Arca.'
+                : 'Unlock with your master passphrase again to enable Touch ID.'}
+            </small>
+          </div>
+          <div class="set-row__v">
+            <Toggle label="Touch ID for this vault" checked={touchId.enrolled}
+              disabled={touchIdPending || busy || (!touchId.enrolled && !touchId.canEnroll)}
+              ontoggle={changeTouchId} />
+          </div>
+        </div>
+      {/if}
+
       <div class="set-row">
         <div class="set-row__k">auto-lock<small>seal the vault after inactivity</small></div>
         <div class="set-row__v">
@@ -397,9 +437,14 @@
       <div class="set-row">
         <div class="set-row__k">lock now<small>seal the vault immediately</small></div>
         <div class="set-row__v">
-          <Button variant="ghost" onclick={lockNow} disabled={busy} aria-keyshortcuts={lockShortcutAria}>
+          <Button variant="ghost" onclick={() => lockNow()} disabled={busy} aria-keyshortcuts={lockShortcutAria}>
             lock now
           </Button>
+          {#if touchId.enrolled}
+            <Button variant="ghost" onclick={() => lockNow(true)} disabled={busy || touchIdPending}>
+              Require master passphrase
+            </Button>
+          {/if}
         </div>
       </div>
     </div>

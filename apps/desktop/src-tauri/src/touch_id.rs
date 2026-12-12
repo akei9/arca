@@ -6,12 +6,14 @@ use std::{
     ptr,
 };
 
-use tauri::{AppHandle, Manager};
 use vault_api::desktop_session::{IssuedQuickUnlock, QuickUnlockCredential};
 use zeroize::Zeroizing;
 
 const CREDENTIAL_SIZE: usize = 32;
 const ACCESS_GROUP_SIZE: usize = b"1234567890.dev.akei9.arca\0".len();
+
+mod activation;
+pub(crate) use activation::{start, TouchId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeychainError {
@@ -31,14 +33,6 @@ pub enum KeychainError {
 pub struct TouchIdKeychain {
     access_group: CString,
     _instance_guard: OwnedFd,
-}
-
-pub(crate) fn start(app: &AppHandle) {
-    let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        // Native state becomes available once the probe and cleanup have finished.
-        app.manage(TouchIdKeychain::open());
-    });
 }
 
 impl TouchIdKeychain {
@@ -62,6 +56,10 @@ impl TouchIdKeychain {
     pub fn store(&self, issued: &IssuedQuickUnlock) -> Result<(), KeychainError> {
         let account = enrollment_account(&issued.enrollment_id)?;
         self.run(Operation::Add(&account, issued.credential.expose_secret()))
+    }
+
+    fn biometry_available(&self) -> bool {
+        self.run(Operation::BiometryAvailable).is_ok()
     }
 
     /// Check attributes without retrieving the wrapping key or opening a prompt.
@@ -136,6 +134,7 @@ enum NativeOperation {
     Delete,
     DeleteAll,
     Probe,
+    BiometryAvailable,
 }
 
 enum Operation<'a> {
@@ -145,6 +144,7 @@ enum Operation<'a> {
     Delete(&'a CStr),
     DeleteAll,
     Probe,
+    BiometryAvailable,
 }
 
 extern "C" {
@@ -211,6 +211,12 @@ impl TouchIdKeychain {
             ),
             Operation::DeleteAll => (NativeOperation::DeleteAll, no_account, no_input, no_output),
             Operation::Probe => (NativeOperation::Probe, no_account, no_input, no_output),
+            Operation::BiometryAvailable => (
+                NativeOperation::BiometryAvailable,
+                no_account,
+                no_input,
+                no_output,
+            ),
         };
         // SAFETY: the native call uses 32-byte buffers only for Add and Read.
         // The buffers and NUL-terminated inputs are borrowed for the synchronous call.

@@ -1,15 +1,15 @@
-import { isVaultLocked, lockVault } from './ipc';
+import { isVaultLocked, lockVault, requireMasterPassphrase } from './ipc';
 import { uiState } from './stores/ui.svelte';
 import { clearEntryDraft, vaultState } from './stores/vault.svelte';
 
 export const NATIVE_AUTO_LOCK_EVENT = 'desktop-vault-auto-locked';
 
-export async function lockCurrentVault(): Promise<void> {
+export async function lockCurrentVault(requirePassphrase = false): Promise<void> {
   if (vaultState.locked) {
     return;
   }
 
-  await lockVault();
+  await (requirePassphrase ? requireMasterPassphrase() : lockVault());
   applyLockedVaultState();
 }
 

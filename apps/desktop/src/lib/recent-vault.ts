@@ -40,7 +40,7 @@ export function promoteRecentVault(recentVault: RecentVault) {
 }
 
 export function removeRecentVault(path: string) {
-  applyRecentVaults(vaultState.recentVaults.filter((vault) => vault.path !== path));
+  vaultState.recentVaults = vaultState.recentVaults.filter((vault) => vault.path !== path);
 }
 
 export function clearRememberedVaultState() {

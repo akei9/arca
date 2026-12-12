@@ -11,6 +11,7 @@
     | 'external'
     | 'eye'
     | 'eye-off'
+    | 'fingerprint'
     | 'history'
     | 'key'
     | 'plus'
@@ -64,6 +65,10 @@
     />
     <path d="M6.6 6.6a2 2 0 0 0 2.8 2.8" />
     <path d="m2 2 12 12" />
+  {:else if name === 'fingerprint'}
+    <path d="M2.4 8a5.6 5.6 0 1 1 11.2 0c0 1.5-.2 2.8-.6 4" />
+    <path d="M4.6 11a11 11 0 0 0 .4-3 3 3 0 0 1 6 0c0 2.3-.4 4.3-1.1 6" />
+    <path d="M8 8c0 2-.3 3.8-.9 5.2" />
   {:else if name === 'history'}
     <path d="M2.6 8a5.4 5.4 0 1 0 1.7-4L2.4 5.8" />
     <path d="M2.4 2.6V6h3.4" />

@@ -7,6 +7,7 @@ pub mod preferences;
 pub mod state;
 #[cfg(target_os = "macos")]
 pub mod touch_id;
+mod touch_id_commands;
 
 use commands::{
     create_entry, create_vault, delete_entry, forget_recent_vault, generate_password, get_entry,
@@ -27,8 +28,7 @@ pub fn run() -> tauri::Result<()> {
         .setup(|app| {
             inactivity::start(app.handle())?;
             #[cfg(target_os = "macos")]
-            {
-                macos_session::start(app.handle());
+            if macos_session::start(app.handle()) {
                 touch_id::start(app.handle());
             }
             Ok(())
@@ -52,6 +52,11 @@ pub fn run() -> tauri::Result<()> {
             search_entries,
             suggest_paths,
             inspect_vault_path,
+            touch_id_commands::get_touch_id_status,
+            touch_id_commands::set_touch_id_enabled,
+            touch_id_commands::unlock_with_touch_id,
+            touch_id_commands::require_master_passphrase,
+            touch_id_commands::select_unlock_vault,
             generate_password,
             get_settings,
             update_settings

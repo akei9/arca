@@ -7,12 +7,15 @@
     inspectVaultPath,
     listEntries,
     rememberCurrentVault,
+    selectUnlockVault,
     suggestPaths,
+    unlockWithTouchId,
     unlockVault,
     type EntryDto,
     type PathInspection,
     type PathSuggestion,
     type RecentVault,
+    type VaultInfo,
   } from '../ipc';
   import { primaryModifierPressed } from '../keyboard';
   import {
@@ -25,10 +28,15 @@
     parentPath,
     relativeRecency,
     validateNewPassphrase,
-    vaultDisplayName,
     vaultNameWithoutExtension,
   } from '../lock-flow';
-  import { promoteRecentVault, removeRecentVault, selectRecentVault } from '../recent-vault';
+  import {
+    clearRememberedVaultState,
+    promoteRecentVault,
+    removeRecentVault,
+    selectRecentVault,
+  } from '../recent-vault';
+  import { unavailableTouchId, watchTouchIdStatus } from '../touch-id';
   import { vaultState } from '../stores/vault.svelte';
   import { uiState } from '../stores/ui.svelte';
   import { Lockup, Lettermark } from './brand';
@@ -57,6 +65,9 @@
   let errorMessage = $state('');
   let capsLockOn = $state(false);
   let busy = $state(false);
+  let touchId = $state(unavailableTouchId);
+  let touchIdPending = $state(false);
+  let touchIdMessage = $state('');
   let dialogOpen = $state(false);
   let pathSuggestions = $state<PathSuggestion[]>([]);
   let pathInspection = $state<PathInspection | null>(null);
@@ -114,6 +125,12 @@
   const canCreate = $derived(Boolean(current && password && passwordConfirmation && !busy));
 
   $effect(() => {
+    const path = mode === 'card' ? current?.path : undefined;
+    touchId = unavailableTouchId;
+    if (path) return watchTouchIdStatus(path, (status) => { touchId = status; });
+  });
+
+  $effect(() => {
     const pathQuery = query;
     if (queryTimer) clearTimeout(queryTimer);
     if (pathQuery === null) {
@@ -159,7 +176,7 @@
     if (pendingAction === 'path') void tick().then(() => pathInput?.focus());
 
     function handleGlobalKeydown(event: KeyboardEvent) {
-      if (!vaultState.locked || busy || event.repeat || event.altKey) return;
+      if (!vaultState.locked || busy || dialogOpen || event.repeat || event.altKey) return;
       const key = event.key.toLowerCase();
       const mod = primaryModifierPressed(event);
 
@@ -259,7 +276,13 @@
       confirmForgetPath = synthetic.path;
     }
     if (preview === 'create' || preview === 'mismatch') {
-      beginCreation('/Users/preview/vaults/new_test.arca', 'new_test.arca');
+      prepareCreation({
+        path: '/Users/preview/vaults/new_test.arca',
+        displayName: 'new_test.arca',
+        available: false,
+        lastOpenedAt: 0,
+      });
+      void tick().then(() => passwordInput?.focus());
       if (preview === 'mismatch') {
         password = 'correct horse battery';
         passwordConfirmation = 'different passphrase';
@@ -280,6 +303,7 @@
 
   function clearErrorOnInput() {
     errorMessage = '';
+    touchIdMessage = '';
   }
 
   function updateCapsLock(event: KeyboardEvent) {
@@ -287,7 +311,7 @@
   }
 
   function openPathPrompt(initialPath = '~/') {
-    if (busy) return;
+    if (busy || dialogOpen) return;
     clearSecrets();
     errorMessage = '';
     if (creating) {
@@ -306,7 +330,7 @@
   }
 
   function forgetCurrentVault() {
-    if (!current) return;
+    if (busy || !current) return;
     openPathPrompt(current.path);
     confirmForgetPath = current.path;
   }
@@ -328,7 +352,7 @@
 
   function activateItem(item: MenuItem) {
     if (item.kind === 'create') {
-      beginCreation(item.path, item.label);
+      void beginCreation(item.path, item.label);
       return;
     }
     if (item.kind === 'recent') {
@@ -348,28 +372,60 @@
     });
   }
 
-  function chooseVault(vault: RecentVault) {
-    clearSecrets();
-    errorMessage = '';
-    creating = false;
-    query = null;
-    current = vault;
-    previousCurrent = vault;
-    selectRecentVault(vault);
-    void tick().then(() => (vault.available ? passwordInput : switchButton)?.focus());
+  async function reconcileUnlockSelection(path: string) {
+    try {
+      await selectUnlockVault(path);
+      return true;
+    } catch {
+      errorMessage = 'Unable to select vault';
+      return false;
+    }
   }
 
-  function beginCreation(path: string, displayName = vaultDisplayName(path)) {
+  function setSelectedVault(vault: RecentVault | null) {
+    current = vault;
+    previousCurrent = vault;
+    if (vault) selectRecentVault(vault);
+    else clearRememberedVaultState();
+  }
+
+  async function chooseVault(vault: RecentVault, destination: 'unlock' | 'create' = 'unlock') {
+    if (busy) return false;
+    busy = true;
+    try {
+      if (!(await reconcileUnlockSelection(vault.path))) return false;
+      dialogOpen = false;
+      if (destination === 'create') {
+        prepareCreation(vault);
+      } else {
+        clearSecrets();
+        errorMessage = '';
+        touchIdMessage = '';
+        creating = false;
+        query = null;
+        setSelectedVault(vault);
+      }
+      await tick();
+      (creating || vault.available ? passwordInput : switchButton)?.focus();
+      return true;
+    } finally {
+      busy = false;
+    }
+  }
+
+  function beginCreation(path: string, displayName: string) {
+    return chooseVault({ path, displayName, available: false, lastOpenedAt: 0 }, 'create');
+  }
+
+  function prepareCreation(vault: RecentVault) {
     previousCurrent = creating ? previousCurrent : current;
     clearSecrets();
     errorMessage = '';
+    touchIdMessage = '';
     query = null;
     creating = true;
-    current = { path, displayName, available: false, lastOpenedAt: 0 };
-    vaultState.vaultPath = path;
-    vaultState.rememberedVaultDisplayName = displayName;
-    vaultState.rememberedVaultAvailable = false;
-    void tick().then(() => passwordInput?.focus());
+    current = vault;
+    selectRecentVault(vault);
   }
 
   function cancelCreation() {
@@ -394,6 +450,7 @@
   }
 
   async function openNativeVault() {
+    if (busy || dialogOpen) return;
     const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     clearSecrets();
     errorMessage = '';
@@ -410,12 +467,13 @@
         return;
       }
       const inspection = await inspectVaultPath(path);
-      chooseVault({
+      const selected = await chooseVault({
         path: inspection.path,
         displayName: inspection.displayName,
         available: inspection.supportedVault,
         lastOpenedAt: 0,
       });
+      if (!selected) await restoreDialogTriggerFocus(trigger);
     } catch {
       errorMessage = 'Unable to open the system file panel';
       await restoreDialogTriggerFocus(trigger);
@@ -425,6 +483,7 @@
   }
 
   async function saveNativeVault() {
+    if (busy || dialogOpen) return;
     const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     clearSecrets();
     errorMessage = '';
@@ -451,7 +510,8 @@
         await restoreDialogTriggerFocus(trigger);
         return;
       }
-      beginCreation(inspection.path, inspection.displayName);
+      const selected = await beginCreation(inspection.path, inspection.displayName);
+      if (!selected) await restoreDialogTriggerFocus(trigger);
     } catch {
       errorMessage = 'Unable to open the system save panel';
       await restoreDialogTriggerFocus(trigger);
@@ -461,15 +521,12 @@
   }
 
   async function submitUnlock() {
-    if (!current?.available || !canUnlock) return;
+    if (dialogOpen || !current?.available || !canUnlock) return;
     busy = true;
     errorMessage = '';
+    touchIdMessage = '';
     try {
-      const info = await unlockVault(current.path, password);
-      const entries = await listEntries();
-      applyUnlockedState(info.name, info.path, entries, info.modifiedAt);
-      clearSecrets();
-      await rememberOpenedVault('Vault unlocked, but it could not be remembered');
+      await finishUnlock(await unlockVault(current.path, password));
     } catch (error) {
       const code = errorCode(error);
       clearSecrets();
@@ -488,8 +545,36 @@
     }
   }
 
+  async function submitTouchId() {
+    if (busy || !current?.available || mode !== 'card' || !touchId.canUnlock) return;
+    busy = true;
+    touchIdPending = true;
+    errorMessage = '';
+    touchIdMessage = '';
+    clearSecrets();
+    try {
+      await finishUnlock(await unlockWithTouchId(current.path));
+    } catch (error) {
+      if (errorCode(error) !== 'touch_id_cancelled') {
+        touchIdMessage = 'Touch ID could not unlock this vault. Use your master passphrase.';
+      }
+      await tick();
+      passwordInput?.focus();
+    } finally {
+      touchIdPending = false;
+      busy = false;
+    }
+  }
+
+  async function finishUnlock(info: VaultInfo) {
+    const entries = await listEntries();
+    applyUnlockedState(info.name, info.path, entries, info.modifiedAt);
+    clearSecrets();
+    await rememberOpenedVault('Vault unlocked, but it could not be remembered');
+  }
+
   async function submitCreate() {
-    if (!current || !canCreate) return;
+    if (dialogOpen || !current || !canCreate) return;
     const validation = validateNewPassphrase(password, passwordConfirmation);
     if (validation) {
       errorMessage = validation;
@@ -535,15 +620,19 @@
   }
 
   async function confirmForget(path: string) {
+    if (busy) return;
     busy = true;
     errorMessage = '';
     try {
       await forgetRecentVault(path);
       removeRecentVault(path);
-      const next = vaultState.recentVaults[0] ?? null;
-      current = next;
-      if (next) selectRecentVault(next);
       confirmForgetPath = null;
+      const next = vaultState.recentVaults[0] ?? null;
+      if (next && await reconcileUnlockSelection(next.path)) {
+        setSelectedVault(next);
+      } else if (current?.path === path) {
+        setSelectedVault(null);
+      }
       if (!next) query = null;
       await tick();
       pathInput?.focus();
@@ -555,6 +644,7 @@
   }
 
   function requestForget(path: string) {
+    if (busy) return;
     confirmForgetPath = path;
   }
 
@@ -622,6 +712,7 @@
                 bind:this={pathInput}
                 bind:value={query}
                 aria-label="vault path"
+                readonly={busy}
                 aria-controls="vault-path-menu"
                 aria-expanded="true"
                 aria-activedescendant={selectedItem?.id}
@@ -630,7 +721,7 @@
               />
               <Kbd value="esc" />
             </div>
-            <div id="vault-path-menu" class="lk-menu" role="listbox" aria-label="Vault path results">
+            <div id="vault-path-menu" class="lk-menu" role="listbox" aria-label="Vault path results" aria-busy={busy}>
               <div class="lk-plist">
                 {#if pathInspection?.canCreate}
                   <button
@@ -638,11 +729,12 @@
                     type="button"
                     role="option"
                     aria-selected={selectedItem?.id === `create:${pathInspection.path}`}
+                    disabled={busy}
                     class:selected={selectedItem?.id === `create:${pathInspection.path}`}
                     class="lk-prow"
                     onmouseenter={() => (selectedIndex = menuItems.findIndex((item) => item.id === `create:${pathInspection?.path}`))}
                     onmousedown={(event) => event.preventDefault()}
-                    onclick={() => beginCreation(pathInspection!.path, pathInspection!.displayName)}
+                    onclick={() => void beginCreation(pathInspection!.path, pathInspection!.displayName)}
                   >
                     <b>+</b><span>create <strong>{pathInspection.displayName}</strong> here</span><small>new vault</small>
                   </button>
@@ -656,13 +748,14 @@
                     {#if confirmForgetPath === vault.path}
                       <div class="lk-pconfirm" role="alert">
                         <span>forget <b>{vault.displayName}</b>?<small>removed from recents only · vault file stays on disk</small></span>
-                        <Button size="xs" variant="bare" onclick={() => (confirmForgetPath = null)}>keep</Button>
-                        <Button size="xs" variant="danger" onclick={() => void confirmForget(vault.path)}>forget</Button>
+                        <Button size="xs" variant="bare" disabled={busy} onclick={() => (confirmForgetPath = null)}>keep</Button>
+                        <Button size="xs" variant="danger" disabled={busy} onclick={() => void confirmForget(vault.path)}>forget</Button>
                       </div>
                     {:else}
                       <div
                         id={itemId}
                         role="option"
+                        aria-disabled={busy}
                         tabindex="-1"
                         aria-selected={selectedItem?.id === itemId}
                         class:selected={selectedItem?.id === itemId}
@@ -673,7 +766,7 @@
                       >
                         <b class="lk-vault-dot">●</b>
                         <span>{vault.displayName}<small>{parentPath(vault.path)}</small></span>
-                        <span class="lk-prow__tail"><em>{vault.available ? relativeRecency(vault.lastOpenedAt) : 'unavailable'}</em><button type="button" onmousedown={(event) => event.stopPropagation()} onclick={(event) => { event.stopPropagation(); requestForget(vault.path); }}>forget</button></span>
+                        <span class="lk-prow__tail"><em>{vault.available ? relativeRecency(vault.lastOpenedAt) : 'unavailable'}</em><button type="button" disabled={busy} onmousedown={(event) => event.stopPropagation()} onclick={(event) => { event.stopPropagation(); requestForget(vault.path); }}>forget</button></span>
                       </div>
                     {/if}
                   {/each}
@@ -688,8 +781,8 @@
                     type="button"
                     role="option"
                     aria-selected={selectedItem?.id === itemId}
-                    aria-disabled={suggestion.kind === 'file' && !suggestion.vaultCandidate}
-                    disabled={suggestion.kind === 'file' && !suggestion.vaultCandidate}
+                    aria-disabled={busy || (suggestion.kind === 'file' && !suggestion.vaultCandidate)}
+                    disabled={busy || (suggestion.kind === 'file' && !suggestion.vaultCandidate)}
                     class:selected={selectedItem?.id === itemId}
                     class="lk-prow"
                     onmouseenter={() => { if (suggestionIndex >= 0) selectedIndex = suggestionIndex; }}
@@ -707,8 +800,8 @@
                 {/each}
               </div>
               <div class="lk-pgui">
-                <button type="button" class="lk-mi" onmousedown={(event) => event.preventDefault()} onclick={() => void openNativeVault()}><Icon name="vault" size={13} /> open vault file…</button>
-                <button type="button" class="lk-mi" onmousedown={(event) => event.preventDefault()} onclick={() => void saveNativeVault()}><Icon name="plus" size={13} /> create new vault</button>
+                <button type="button" class="lk-mi" disabled={busy} onmousedown={(event) => event.preventDefault()} onclick={() => void openNativeVault()}><Icon name="vault" size={13} /> open vault file…</button>
+                <button type="button" class="lk-mi" disabled={busy} onmousedown={(event) => event.preventDefault()} onclick={() => void saveNativeVault()}><Icon name="plus" size={13} /> create new vault</button>
               </div>
             </div>
           </div>
@@ -740,6 +833,15 @@
                 </div>
               </div>
             {:else}
+              {#if !creating && (touchId.canUnlock || touchIdPending)}
+                <Button class="unlock__cta lk-touch-id" variant="ghost" onclick={submitTouchId} disabled={busy}>
+                  <Icon name="fingerprint" size={17} />
+                  {touchIdPending ? 'Waiting for Touch ID…' : 'Unlock with Touch ID'}
+                </Button>
+              {/if}
+              {#if !creating && touchIdMessage}
+                <p class="lk-touch-id__message" role="status">{touchIdMessage}</p>
+              {/if}
               <div class="lk-pw">
                 <label>
                   <div class="lk-label"><span>{creating ? 'new_master_password' : 'master_password'}</span><span>argon2id · chacha20</span></div>
