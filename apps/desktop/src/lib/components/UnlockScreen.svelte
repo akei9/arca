@@ -28,10 +28,14 @@
     parentPath,
     relativeRecency,
     validateNewPassphrase,
-    vaultDisplayName,
     vaultNameWithoutExtension,
   } from '../lock-flow';
-  import { promoteRecentVault, removeRecentVault, selectRecentVault } from '../recent-vault';
+  import {
+    clearRememberedVaultState,
+    promoteRecentVault,
+    removeRecentVault,
+    selectRecentVault,
+  } from '../recent-vault';
   import { unavailableTouchId, watchTouchIdStatus } from '../touch-id';
   import { vaultState } from '../stores/vault.svelte';
   import { uiState } from '../stores/ui.svelte';
@@ -172,7 +176,7 @@
     if (pendingAction === 'path') void tick().then(() => pathInput?.focus());
 
     function handleGlobalKeydown(event: KeyboardEvent) {
-      if (!vaultState.locked || busy || event.repeat || event.altKey) return;
+      if (!vaultState.locked || busy || dialogOpen || event.repeat || event.altKey) return;
       const key = event.key.toLowerCase();
       const mod = primaryModifierPressed(event);
 
@@ -272,7 +276,13 @@
       confirmForgetPath = synthetic.path;
     }
     if (preview === 'create' || preview === 'mismatch') {
-      beginCreation('/Users/preview/vaults/new_test.arca', 'new_test.arca');
+      prepareCreation({
+        path: '/Users/preview/vaults/new_test.arca',
+        displayName: 'new_test.arca',
+        available: false,
+        lastOpenedAt: 0,
+      });
+      void tick().then(() => passwordInput?.focus());
       if (preview === 'mismatch') {
         password = 'correct horse battery';
         passwordConfirmation = 'different passphrase';
@@ -301,7 +311,7 @@
   }
 
   function openPathPrompt(initialPath = '~/') {
-    if (busy) return;
+    if (busy || dialogOpen) return;
     clearSecrets();
     errorMessage = '';
     if (creating) {
@@ -342,7 +352,7 @@
 
   function activateItem(item: MenuItem) {
     if (item.kind === 'create') {
-      beginCreation(item.path, item.label);
+      void beginCreation(item.path, item.label);
       return;
     }
     if (item.kind === 'recent') {
@@ -362,40 +372,60 @@
     });
   }
 
-  async function chooseVault(vault: RecentVault) {
-    if (busy) return;
-    busy = true;
+  async function reconcileUnlockSelection(path: string) {
     try {
-      await selectUnlockVault(vault.path);
+      await selectUnlockVault(path);
+      return true;
     } catch {
       errorMessage = 'Unable to select vault';
-      return;
+      return false;
+    }
+  }
+
+  function setSelectedVault(vault: RecentVault | null) {
+    current = vault;
+    previousCurrent = vault;
+    if (vault) selectRecentVault(vault);
+    else clearRememberedVaultState();
+  }
+
+  async function chooseVault(vault: RecentVault, destination: 'unlock' | 'create' = 'unlock') {
+    if (busy) return false;
+    busy = true;
+    try {
+      if (!(await reconcileUnlockSelection(vault.path))) return false;
+      dialogOpen = false;
+      if (destination === 'create') {
+        prepareCreation(vault);
+      } else {
+        clearSecrets();
+        errorMessage = '';
+        touchIdMessage = '';
+        creating = false;
+        query = null;
+        setSelectedVault(vault);
+      }
+      await tick();
+      (creating || vault.available ? passwordInput : switchButton)?.focus();
+      return true;
     } finally {
       busy = false;
     }
-    clearSecrets();
-    errorMessage = '';
-    touchIdMessage = '';
-    creating = false;
-    query = null;
-    current = vault;
-    previousCurrent = vault;
-    selectRecentVault(vault);
-    void tick().then(() => (vault.available ? passwordInput : switchButton)?.focus());
   }
 
-  function beginCreation(path: string, displayName = vaultDisplayName(path)) {
-    if (busy) return;
+  function beginCreation(path: string, displayName: string) {
+    return chooseVault({ path, displayName, available: false, lastOpenedAt: 0 }, 'create');
+  }
+
+  function prepareCreation(vault: RecentVault) {
     previousCurrent = creating ? previousCurrent : current;
     clearSecrets();
     errorMessage = '';
+    touchIdMessage = '';
     query = null;
     creating = true;
-    current = { path, displayName, available: false, lastOpenedAt: 0 };
-    vaultState.vaultPath = path;
-    vaultState.rememberedVaultDisplayName = displayName;
-    vaultState.rememberedVaultAvailable = false;
-    void tick().then(() => passwordInput?.focus());
+    current = vault;
+    selectRecentVault(vault);
   }
 
   function cancelCreation() {
@@ -420,7 +450,7 @@
   }
 
   async function openNativeVault() {
-    if (busy) return;
+    if (busy || dialogOpen) return;
     const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     clearSecrets();
     errorMessage = '';
@@ -437,12 +467,13 @@
         return;
       }
       const inspection = await inspectVaultPath(path);
-      await chooseVault({
+      const selected = await chooseVault({
         path: inspection.path,
         displayName: inspection.displayName,
         available: inspection.supportedVault,
         lastOpenedAt: 0,
       });
+      if (!selected) await restoreDialogTriggerFocus(trigger);
     } catch {
       errorMessage = 'Unable to open the system file panel';
       await restoreDialogTriggerFocus(trigger);
@@ -452,7 +483,7 @@
   }
 
   async function saveNativeVault() {
-    if (busy) return;
+    if (busy || dialogOpen) return;
     const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     clearSecrets();
     errorMessage = '';
@@ -479,7 +510,8 @@
         await restoreDialogTriggerFocus(trigger);
         return;
       }
-      beginCreation(inspection.path, inspection.displayName);
+      const selected = await beginCreation(inspection.path, inspection.displayName);
+      if (!selected) await restoreDialogTriggerFocus(trigger);
     } catch {
       errorMessage = 'Unable to open the system save panel';
       await restoreDialogTriggerFocus(trigger);
@@ -489,7 +521,7 @@
   }
 
   async function submitUnlock() {
-    if (!current?.available || !canUnlock) return;
+    if (dialogOpen || !current?.available || !canUnlock) return;
     busy = true;
     errorMessage = '';
     touchIdMessage = '';
@@ -542,7 +574,7 @@
   }
 
   async function submitCreate() {
-    if (!current || !canCreate) return;
+    if (dialogOpen || !current || !canCreate) return;
     const validation = validateNewPassphrase(password, passwordConfirmation);
     if (validation) {
       errorMessage = validation;
@@ -594,10 +626,13 @@
     try {
       await forgetRecentVault(path);
       removeRecentVault(path);
-      const next = vaultState.recentVaults[0] ?? null;
-      current = next;
-      if (next) selectRecentVault(next);
       confirmForgetPath = null;
+      const next = vaultState.recentVaults[0] ?? null;
+      if (next && await reconcileUnlockSelection(next.path)) {
+        setSelectedVault(next);
+      } else if (current?.path === path) {
+        setSelectedVault(null);
+      }
       if (!next) query = null;
       await tick();
       pathInput?.focus();
@@ -699,7 +734,7 @@
                     class="lk-prow"
                     onmouseenter={() => (selectedIndex = menuItems.findIndex((item) => item.id === `create:${pathInspection?.path}`))}
                     onmousedown={(event) => event.preventDefault()}
-                    onclick={() => beginCreation(pathInspection!.path, pathInspection!.displayName)}
+                    onclick={() => void beginCreation(pathInspection!.path, pathInspection!.displayName)}
                   >
                     <b>+</b><span>create <strong>{pathInspection.displayName}</strong> here</span><small>new vault</small>
                   </button>

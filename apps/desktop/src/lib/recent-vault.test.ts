@@ -60,7 +60,7 @@ describe('recent vault state', () => {
     expect(uiState.sealedPromptOpen).toBe(true);
   });
 
-  it('removes one recent locator and selects the next without clearing the collection', () => {
+  it('removes one recent locator without changing the displayed selection', () => {
     const first = recentVault('first.arca');
     const second = recentVault('second.arca');
     applyRecentVaults([first, second]);
@@ -68,7 +68,7 @@ describe('recent vault state', () => {
     removeRecentVault(first.path);
 
     expect(vaultState.recentVaults).toEqual([second]);
-    expect(vaultState.rememberedVaultDisplayName).toBe('second.arca');
+    expect(vaultState.rememberedVaultDisplayName).toBe('first.arca');
   });
 
   it('completes startup restoration when preferences cannot load', async () => {
