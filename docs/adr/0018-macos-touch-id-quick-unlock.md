@@ -174,11 +174,13 @@ enrollment only after protected storage succeeds. If the required protection is
 unavailable, offer the passphrase flow.
 
 Check eligibility with attributes-only Keychain queries and
-`LAContext.interactionNotAllowed = true`. The UI requests a Touch ID prompt only
-after an explicit user action. Launch, window focus, and wake may refresh
-availability without prompting. Use a fixed localized verb phrase such as
-“unlock your vault”. macOS supplies the app name and the surrounding text. Keep
-the reason independent of vault names, paths, and other file-controlled data.
+`LAContext.interactionNotAllowed = true`. If macOS reports that interaction is
+required for the attributes of an enrolled item, Arca may offer the Touch ID
+button. The UI requests a Touch ID prompt only after an explicit user action.
+Launch, window focus, and wake may refresh availability without prompting. Use
+a fixed localized verb phrase such as “unlock your vault”. macOS supplies the app
+name and the surrounding text. Keep the reason independent of vault names,
+paths, and other file-controlled data.
 
 For each attempt, create a fresh `LAContext` with
 `touchIDAuthenticationAllowableReuseDuration = 0`. Authorization to redeem comes
