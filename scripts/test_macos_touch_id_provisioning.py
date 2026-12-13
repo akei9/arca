@@ -57,8 +57,10 @@ class ProvisioningTest(unittest.TestCase):
             embedded.write_bytes(profile.read_bytes())
 
             def codesign(*command):
-                if "--extract-certificates" in command:
-                    prefix = command[command.index("--extract-certificates") + 1]
+                option = command[2]
+                if option.startswith("--extract-certificates="):
+                    prefix = option.removeprefix("--extract-certificates=")
+                    self.assertEqual(command[3:], (bundle,))
                     Path(f"{prefix}0").write_bytes(certificate)
                 if "--entitlements" in command:
                     self.assertIn("--xml", command)

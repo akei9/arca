@@ -83,7 +83,7 @@ def verify(directory, bundle):
         raise ValueError("The signed app does not have the expected release entitlements.")
     with tempfile.TemporaryDirectory(dir=directory) as certificates:
         prefix = Path(certificates) / "signer"
-        tool_output("codesign", "--display", "--extract-certificates", prefix, bundle)
+        tool_output("codesign", "--display", f"--extract-certificates={prefix}", bundle)
         leaf = Path(f"{prefix}0").read_bytes()
         if leaf not in profile.get("DeveloperCertificates", []):
             raise ValueError("The provisioning profile does not authorize the signing certificate.")
