@@ -411,7 +411,7 @@
         loading_vault_locator
       </section>
     {:else if vaultState.locked}
-      <UnlockScreen variant={unlockSurface} />
+      <UnlockScreen variant={unlockSurface} versionLabel={chromeVersion} />
     {:else}
       <VaultShell />
     {/if}
