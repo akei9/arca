@@ -19,6 +19,7 @@ pub(crate) use activation::{start, TouchId};
 pub enum KeychainError {
     Unavailable,
     Missing,
+    InteractionRequired,
     Cancelled,
     AuthenticationFailed,
     Duplicate,
@@ -62,14 +63,10 @@ impl TouchIdKeychain {
         self.run(Operation::BiometryAvailable).is_ok()
     }
 
-    /// Check attributes without retrieving the wrapping key or opening a prompt.
-    pub fn contains(&self, enrollment_id: &str) -> Result<bool, KeychainError> {
+    /// Determine whether to offer an unlock attempt without prompting or reading the key.
+    pub fn can_offer_unlock(&self, enrollment_id: &str) -> Result<bool, KeychainError> {
         let account = enrollment_account(enrollment_id)?;
-        match self.run(Operation::Inspect(&account)) {
-            Ok(()) => Ok(true),
-            Err(KeychainError::Missing) => Ok(false),
-            Err(error) => Err(error),
-        }
+        inspection_allows_prompt(self.run(Operation::Inspect(&account)))
     }
 
     /// Retrieve a credential after an explicit user action. This can block for
@@ -111,12 +108,23 @@ fn ignore_missing(result: Result<(), KeychainError>) -> Result<(), KeychainError
     }
 }
 
+fn inspection_allows_prompt(result: Result<(), KeychainError>) -> Result<bool, KeychainError> {
+    match result {
+        // macOS may require authentication even for the attributes of a protected item.
+        // This only permits offering a button. Retrieval still requires its Keychain ACL.
+        Ok(()) | Err(KeychainError::InteractionRequired) => Ok(true),
+        Err(KeychainError::Missing) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 // OSStatus constants from the macOS SDK's Security/SecBase.h.
 fn status_result(status: i32) -> Result<(), KeychainError> {
     match status {
         0 => Ok(()),
         -128 => Err(KeychainError::Cancelled),
-        -25291 | -25308 | -34018 => Err(KeychainError::Unavailable),
+        -25291 | -34018 => Err(KeychainError::Unavailable),
+        -25308 => Err(KeychainError::InteractionRequired),
         -25293 => Err(KeychainError::AuthenticationFailed),
         -25299 => Err(KeychainError::Duplicate),
         -25300 => Err(KeychainError::Missing),
@@ -261,6 +269,23 @@ mod tests {
                 Err(KeychainError::InvalidEnrollment)
             );
         }
+    }
+
+    #[test]
+    fn protected_inspection_can_offer_a_prompt_without_treating_it_as_authenticated() {
+        let result = status_result(-25308);
+        assert_eq!(inspection_allows_prompt(result), Ok(true));
+        assert_eq!(result, Err(KeychainError::InteractionRequired));
+        assert_eq!(
+            ignore_missing(result),
+            Err(KeychainError::InteractionRequired)
+        );
+        assert_eq!(inspection_allows_prompt(status_result(0)), Ok(true));
+        assert_eq!(inspection_allows_prompt(status_result(-25300)), Ok(false));
+        assert_eq!(
+            inspection_allows_prompt(status_result(-34018)),
+            Err(KeychainError::Unavailable)
+        );
     }
 
     #[test]

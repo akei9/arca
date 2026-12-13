@@ -60,10 +60,10 @@ impl TouchId {
         path: Option<&Path>,
     ) -> Result<TouchIdStatus, ArcaError> {
         let mut status = session.quick_unlock_status(path)?;
-        let mut credential_present = false;
+        let mut can_offer_unlock = false;
         if let Some(id) = session.quick_unlock_enrollment_id()? {
-            match self.keychain.contains(&id) {
-                Ok(true) => credential_present = true,
+            match self.keychain.can_offer_unlock(&id) {
+                Ok(true) => can_offer_unlock = true,
                 Ok(false) => {
                     session.revoke_missing_quick_unlock(&id, &status)?;
                     self.reconcile(session)?;
@@ -79,7 +79,7 @@ impl TouchId {
             can_enroll: available && status.can_enroll,
             // A click or key press on the control can supply fresh native input.
             // Rust checks that proof when the caller tries to prepare a prompt.
-            can_unlock: available && credential_present && status.selected_vault_enrolled,
+            can_unlock: available && can_offer_unlock && status.selected_vault_enrolled,
         })
     }
 
