@@ -45,6 +45,7 @@
 
   interface Props {
     variant?: 'two-pane' | 'sealed';
+    versionLabel?: string;
   }
 
   type MenuItem =
@@ -52,7 +53,7 @@
     | { id: string; kind: 'recent'; vault: RecentVault; label: string }
     | { id: string; kind: 'suggestion'; suggestion: PathSuggestion; label: string };
 
-  let { variant: _variant = 'two-pane' }: Props = $props();
+  let { variant: _variant = 'two-pane', versionLabel = '' }: Props = $props();
   const initialCurrent = vaultState.recentVaults.find((vault) => vault.path === vaultState.vaultPath) ?? null;
   let current = $state<RecentVault | null>(initialCurrent);
   let previousCurrent = $state<RecentVault | null>(initialCurrent);
@@ -667,7 +668,7 @@
   <div class="unlock lk">
     <div class="unlock__left">
       <div class="unlock__caption mono">
-        <span>v01 · 2026</span>
+        <span>{versionLabel}</span>
         <span>identity · <b>arca</b></span>
       </div>
       <div>

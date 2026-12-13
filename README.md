@@ -8,14 +8,12 @@
 Open-source, local-first password vault with a terminal-inspired UI.
 
 Arca keeps your credentials in a single encrypted vault file on your own
-machine - no accounts, no sync, no telemetry. The vault is decrypted only while
-it is unlocked, and locking zeroizes the decrypted vault held in Arca's Rust
-core.
+machine - no accounts, no sync, no telemetry. Locking clears the decrypted vault
+from Arca's Rust session.
 
-> **Pre-1.0.** The first tagged release is
-> [v0.1.0](https://github.com/akei9/arca/releases/latest); Arca has not had an
-> independent security audit. Review the code and threat model before trusting
-> it with real secrets.
+> **Pre-1.0.** Arca has not had an independent security audit. Review the code and
+> threat model before trusting it with real secrets. Downloads are available in the
+> [latest desktop release](https://github.com/akei9/arca/releases/latest).
 
 ## Features
 
@@ -26,9 +24,14 @@ core.
 
 - **Local encrypted vault** - one portable vault file, opened with your master password.
 - **Entries** - title, username, password, URL, notes, collection, and tags, with fast search.
-- **Password generator** - configurable length and character classes, with an entropy readout.
+- **Password generator** - random passwords, memorable passphrases, and PINs, with an entropy estimate.
 - **Reveal & copy discipline** - passwords stay masked until explicitly revealed; the clipboard auto-clears after a configurable timeout.
-- **Auto-lock** - the vault locks after a configurable period of inactivity.
+- **Auto-lock** - Rust locks the vault after a configurable period of inactivity.
+- **Touch ID quick unlock** - opt in for a vault on a Mac with Touch ID using the
+  signed desktop build (v0.2.0 or later). After a master passphrase unlock, go to
+  **Settings → Security** and enable **Touch ID for this vault**. Reopen it with
+  Touch ID after a routine lock for up to eight hours from the passphrase unlock,
+  or until you quit Arca.
 - **Revision history** - a bounded, encrypted history of prior entry versions; reveal or copy a previous password on demand.
 - **Audit** - surfaces weak or reused credentials without exposing plaintext.
 
@@ -47,6 +50,11 @@ core.
 - **Vault format:** KeePass KDBX 4, so vaults stay portable and interoperable. Persistence goes through the [`keepass`](https://crates.io/crates/keepass) crate.
 - **At-rest encryption:** Arca pins the KDBX 4 parameters rather than relying on library defaults - **Argon2id** key derivation from your master password (128 MiB, 3 iterations, parallelism 4), a **ChaCha20** outer cipher, and a **ChaCha20** stream cipher for protected fields.
 - **Secret handling:** while the vault is unlocked, decrypted values necessarily flow through the app to be shown or copied - the Rust session state, the Tauri IPC responses, UI strings, and the system clipboard during reveal/copy. Rust-side secrets use `Zeroizing`/`ZeroizeOnDrop` and are zeroized on lock, and secrets are never logged; clipboard contents clear on the configured timeout rather than on lock.
+- **Touch ID** - the macOS Keychain holds a vault-specific wrapping credential.
+  While enrolled, an encrypted passphrase record stays in Rust memory for the
+  remainder of the quick-unlock window. Switching vaults or choosing **Require
+  master passphrase** ends the enrollment. See
+  [ADR-0018](docs/adr/0018-macos-touch-id-quick-unlock.md).
 - **Local only:** no sync, accounts, or telemetry in this release. You own your vault file and are responsible for its backups.
 
 To report a vulnerability, see [SECURITY.md](.github/SECURITY.md). Please do not
@@ -78,8 +86,8 @@ Download the latest signed and notarized macOS build from the
 
 1. Download `Arca_<version>_aarch64.dmg`.
 2. Open it and drag **Arca** into your Applications folder.
-3. Launch it - the build is signed with a Developer ID certificate and notarized
-   by Apple, so it opens without a Gatekeeper prompt.
+3. Launch **Arca**. The build is signed with a Developer ID certificate and
+   notarized by Apple.
 
 Only macOS on Apple Silicon (`aarch64-apple-darwin`) is published today; for any
 other platform, build from source below.
@@ -119,7 +127,8 @@ cargo test --workspace
 </picture>
 
 - `apps/desktop` - Tauri v2 desktop app (Svelte 5 frontend + thin Rust command layer).
-- `packages/vault-core` - Rust crate holding all cryptography, vault parsing, and secret handling.
+- `packages/vault-api` - shared client contract, capability policy, and vault sessions.
+- `packages/vault-core` - Rust crate for cryptography, vault parsing, and persistence.
 
 ## Contributing
 
