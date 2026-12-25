@@ -29,3 +29,4 @@ new ADR instead of editing the accepted record in place.
 | [0016](0016-local-quick-unlock-credential.md) | accepted | Local quick-unlock credential |
 | [0017](0017-persistent-quick-unlock.md) | accepted | Persistent quick unlock for iOS |
 | [0018](0018-macos-touch-id-quick-unlock.md) | accepted | Touch ID quick unlock for macOS |
+| [0019](0019-breach-alerts.md) | proposed | Breach alerts matched on the device |
