@@ -47,10 +47,28 @@ different data to leave the device:
 | Ask the breach service about each site | The user's list of sites | Rejected |
 | Look up the user's email address | The address, or a hash prefix on higher paid plans; every user needs an API key | Rejected for now |
 | Run an Arca service that watches for the user | Sites or addresses, held on a server | Rejected, conflicts with ADR-0009 |
+| Keep a curated Arca list of local breaches | Nothing from the vault | Possible later, needs an owner and a source for every item |
 
 Firefox and 1Password both use the first option for site breaches. Firefox
 compares each saved login's host with the breach domain and the date the password
 last changed, all on the device.
+
+### What the public list covers
+
+Measured on 2026-12-25 from the live list:
+
+- 1,065 items. 969 remain after the filters below, and 628 of those include
+  passwords. 132 were added in the last 12 months.
+- Six items are Polish sites, found by a `.pl` domain or by their description:
+  Morele.net, Autocentrum.pl, CD Projekt RED, Evermotion, and two torrent
+  trackers. Morele.net is the only general online shop. The most recent breach is
+  from January 2021.
+- For items added since 2024, the median time from breach to listing is 35 days.
+
+Site alerts are therefore useful for international services and weak for local
+ones. Pwned Passwords does not depend on the site. It already knows common Polish
+passwords such as `haslo123`, seen 211,923 times. This is why phase 2 follows
+phase 1 directly.
 
 ## Proposed Decision
 
@@ -58,9 +76,12 @@ last changed, all on the device.
 
 When alerts are on, the running desktop app downloads
 `https://haveibeenpwned.com/api/v3/breaches` at most once a day. The request is
-the same for every user. It carries no cookie, no identifier, and the fixed user
-agent `Arca`. The list is stored in the app data directory. It is public data, so
-the file shows only that alerts are on.
+the same for every user. It carries no identifier and the fixed user agent `Arca`.
+The endpoint needs no key. It returns about 1.2 MB of JSON, 225 KB compressed, and
+sends no `ETag`, so each update is a full download. The response sets a `__cf_bm`
+cookie. The client must not store or return cookies, or requests could be linked.
+The list is stored in the app data directory. It is public data, so the file shows
+only that alerts are on.
 
 Rust matches the list against the open vault after unlock, after a list update,
 and after an entry changes. A locked vault is never matched.
@@ -80,6 +101,9 @@ subdomain of it. Skip:
 | `breachCleared` | Passwords leaked, and the current password is known to be newer | cleared |
 | none | The entry was created after the breach | not shown |
 
+One site can have several breaches. 21 domains on the list do. Group them under
+one entry and lead with the most serious.
+
 If the leaked password is also used by other entries, those entries are flagged
 too. They stay flagged after the first entry gets a new password, because the old
 one is still public.
@@ -96,7 +120,7 @@ Derive the age from `ArcaRevisions`. Do not store a new field.
 - Never use the entry's `updated_at` alone. Renaming an entry would clear a real
   alert.
 
-HIBP describes breach dates as approximate. Treat a password set up to 90 days
+HIBP says to use breach dates "as a guide only". Treat a password set up to 90 days
 after the date as exposed, and show months rather than days.
 
 ### Boundaries
@@ -113,7 +137,7 @@ after the date as exposed, and show months rather than days.
 
 ### The list is untrusted input
 
-- HTTPS to one host, no redirects, a 10 second timeout, and a size limit.
+- HTTPS to one host, no redirects, a 10 second timeout, and an 8 MB size limit.
 - Cap string lengths. Show every value as plain text. Never render the HTML
   description or load the logo.
 - Alerts carry no link to the breached site, so a tampered list cannot send the
@@ -126,6 +150,8 @@ after the date as exposed, and show months rather than days.
 - While alerts are off, the audit must not suggest that breaches are being
   checked. Settings says that Arca makes no network requests.
 - Say that the site was breached. Do not say that the user's account was.
+- Some items are public profile data that others scraped. When no passwords were
+  involved, say that data from the site was published, not that the site leaked it.
 - Credit Have I Been Pwned with a visible link, as its CC BY 4.0 licence requires.
 - Show alerts in the app only: after unlock, on the audit tab, and on the entry.
   System notifications could show site names on a locked screen.
@@ -148,8 +174,8 @@ memory until lock.
 
 The service learns the IP address and the prefixes. One prefix fits many
 passwords, but the same set of prefixes could be recognized again later. The
-switch must say so. SHA-1 is part of the service's protocol here and protects
-nothing in Arca.
+switch must say so. The service needs no key and has no rate limit. SHA-1 is part
+of the service's protocol here and protects nothing in Arca.
 
 ## Prerequisites
 
@@ -174,8 +200,9 @@ nothing in Arca.
 | A tampered list | Can cause false or missing alerts, cannot run code or add links |
 | A compromised webview | Findings for the open vault, with no network access to send them |
 
-- The list holds only breaches that Have I Been Pwned has loaded. No alert does
-  not mean no breach. The interface must not imply that it does.
+- The list holds only breaches that Have I Been Pwned has loaded, usually weeks
+  after they happen, and few local sites. No alert does not mean no breach. The
+  interface must not imply that it does.
 - Arca cannot tell whether the user's account was in a breach.
 - Alerts need the app running and the vault unlocked. There is no background
   service.
@@ -202,8 +229,8 @@ nothing in Arca.
 | 3 | Password age and matching in `vault-core` with fixtures | yes |
 | 4 | `breach-feed`, daily schedule, opt-in setting | yes, first network access |
 | 5 | Alerts in the overview, audit, and entry | yes, copy |
-| 6 | `ArcaBreachAcks` | yes, persistence |
-| 7 | Phase 2 password check | yes, new crate and secret-derived data |
+| 6 | Phase 2 password check | yes, new crate and secret-derived data |
+| 7 | `ArcaBreachAcks` | yes, persistence |
 
 ## Consequences
 
@@ -216,7 +243,8 @@ nothing in Arca.
 ### Negative
 
 - Arca gains its first network dependency and TLS stack.
-- Smaller breaches, including many local shops, may never appear on the list.
+- Site alerts will miss most breaches of local shops. Only the password check
+  covers those, and only when the leaked passwords become public.
 - "Local only" in the README becomes "no network requests unless you turn on
   breach alerts".
 
