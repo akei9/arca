@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{Cursor, ErrorKind};
 use std::path::Path;
 
-use jiff::{civil::DateTime, tz::Offset, Timestamp};
+use jiff::{fmt::temporal::Pieces, SignedDuration};
 use keepass::config::{DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig};
 use keepass::db::{Entry as KeepassEntry, EntryId, EntryMut};
 use keepass::error::{DatabaseKeyError, DatabaseOpenError, DatabaseSaveError};
@@ -96,7 +96,7 @@ fn open_vault_reader(
 ) -> Result<(VaultMeta, Vec<VaultEntry>), VaultError> {
     let key = DatabaseKey::new().with_password(password);
     let database = Database::open(reader, key).map_err(map_open_error)?;
-    let meta = meta_from_database(&database)?;
+    let meta = meta_from_database(&database);
     let entries = entries_from_database(&database)?;
 
     Ok((meta, entries))
@@ -242,7 +242,7 @@ fn populate_keepass_entry(
     Ok(())
 }
 
-fn meta_from_database(database: &Database) -> Result<VaultMeta, VaultError> {
+fn meta_from_database(database: &Database) -> VaultMeta {
     let now = now_rfc3339();
     let root = database.root();
     let created_at = root
@@ -250,17 +250,15 @@ fn meta_from_database(database: &Database) -> Result<VaultMeta, VaultError> {
         .creation
         .as_ref()
         .map(from_keepass_time)
-        .transpose()?
         .unwrap_or_else(|| now.clone());
     let modified_at = root
         .times
         .last_modification
         .as_ref()
         .map(from_keepass_time)
-        .transpose()?
         .unwrap_or(now);
 
-    Ok(VaultMeta {
+    VaultMeta {
         name: database
             .meta
             .database_name
@@ -268,7 +266,7 @@ fn meta_from_database(database: &Database) -> Result<VaultMeta, VaultError> {
             .unwrap_or_else(|| root.name.clone()),
         created_at,
         modified_at,
-    })
+    }
 }
 
 fn entries_from_database(database: &Database) -> Result<Vec<VaultEntry>, VaultError> {
@@ -285,14 +283,12 @@ fn vault_entry_from_keepass_entry(entry: &KeepassEntry) -> Result<VaultEntry, Va
         .creation
         .as_ref()
         .map(from_keepass_time)
-        .transpose()?
         .unwrap_or_else(|| now.clone());
     let updated_at = entry
         .times
         .last_modification
         .as_ref()
         .map(from_keepass_time)
-        .transpose()?
         .unwrap_or(now);
 
     Ok(VaultEntry {
@@ -327,28 +323,36 @@ fn optional_string(value: Option<&str>) -> Option<String> {
         .map(std::string::ToString::to_string)
 }
 
-// KeePass 0.17 exposes its UTC civil timestamps through fields without
-// re-exporting their type. Keep the temporary text conversion at this boundary.
+// KeePass 0.17 exposes UTC civil times without re-exporting their type.
+// Apply the offset directly to the civil time. Jiff's Timestamp reserves
+// space for every possible offset and cannot represent the end of year 9999.
 fn to_keepass_time<T: std::str::FromStr>(value: &str) -> Result<T, VaultError> {
-    let timestamp = value
-        .parse::<Timestamp>()
+    let parts = Pieces::parse(value).map_err(|_| invalid_timestamp())?;
+    let time = parts.time().ok_or_else(invalid_timestamp)?;
+    let offset = parts.to_numeric_offset().ok_or_else(invalid_timestamp)?;
+    if offset.seconds() % 60 != 0 {
+        return Err(invalid_timestamp());
+    }
+    let utc = parts
+        .date()
+        .to_datetime(time)
+        .checked_sub(SignedDuration::from_secs(i64::from(offset.seconds())))
         .map_err(|_| invalid_timestamp())?;
-    Offset::UTC
-        .to_datetime(timestamp)
-        .to_string()
-        .parse()
-        .map_err(|_| invalid_timestamp())
+
+    // Jiff reads RFC 3339 leap seconds as :59. The minute-aligned offset
+    // changes the date and minute, but preserves the original seconds field.
+    let civil = if value.get(16..19) == Some(":60") {
+        utc.strftime("%FT%H:%M:60%.f").to_string()
+    } else {
+        utc.to_string()
+    };
+    civil.parse().map_err(|_| invalid_timestamp())
 }
 
-fn from_keepass_time(value: &impl std::fmt::Display) -> Result<String, VaultError> {
-    let utc = value
-        .to_string()
-        .parse::<DateTime>()
-        .map_err(|_| invalid_timestamp())?;
-    let timestamp = Offset::UTC
-        .to_timestamp(utc)
-        .map_err(|_| invalid_timestamp())?;
-    Ok(timestamp.display_with_offset(Offset::UTC).to_string())
+fn from_keepass_time(value: &impl std::fmt::Display) -> String {
+    // KeePass civil times are already UTC. Preserve the seconds verbatim,
+    // including KDBX3 leap seconds, when converting the separator to RFC 3339.
+    format!("{value}+00:00").replacen(' ', "T", 1)
 }
 
 fn invalid_timestamp() -> VaultError {
@@ -455,6 +459,66 @@ mod tests {
             std::fs::read(&path).expect("fixture should remain readable"),
             original_contents
         );
+    }
+
+    #[test]
+    fn keepass_time_requires_an_explicit_minute_aligned_offset() {
+        for value in ["2024-01-01T12:00:00", "2024-01-01T12:00:00+01:00:30"] {
+            let mut meta = super::new_vault_meta("Invalid timestamp");
+            meta.created_at = value.to_string();
+            assert!(matches!(
+                super::database_from_entries(&meta, &[]),
+                Err(VaultError::SerializationError(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn keepass_leap_second_survives_import_and_export() {
+        // KDBX3 uses ISO timestamps. Exercise the exact civil type supplied by
+        // KeePass before KDBX4 encodes timestamps as whole seconds.
+        let mut database = Database::with_config(super::arca_database_config());
+        database.root_mut().times.creation = Some(
+            "2016-12-31T23:59:60"
+                .parse()
+                .expect("valid KeePass leap second"),
+        );
+        let mut meta = super::meta_from_database(&database);
+        assert_eq!(meta.created_at, "2016-12-31T23:59:60+00:00");
+
+        meta.modified_at = "2017-01-01T00:59:60+01:00".to_string();
+        let exported = super::database_from_entries(&meta, &[]).expect("export leap second");
+        let leap = database.root().times.creation;
+        assert_eq!(exported.root().times.creation, leap);
+        assert_eq!(exported.root().times.last_modification, leap);
+
+        // KDBX4 stores elapsed whole seconds. Its wire representation maps
+        // :60 to the next minute, just as the original KeePass writer did.
+        let vault_password = test_vault_password();
+        let bytes = save_vault_bytes(&vault_password, &meta, &[]).expect("save leap second");
+        let (reopened, _) = open_vault_bytes(&bytes, &vault_password).expect("open leap second");
+        assert_eq!(reopened.created_at, "2017-01-01T00:00:00+00:00");
+        assert_eq!(reopened.modified_at, reopened.created_at);
+    }
+
+    #[test]
+    fn keepass_final_second_of_year_9999_survives_open_save_and_reopen() {
+        let vault_password = test_vault_password();
+        let mut meta = super::new_vault_meta("Timestamp compatibility");
+        meta.modified_at = "9999-12-31T23:59:59Z".to_string();
+        let mut entry = create_entry("Timestamp test", "", &test_entry_credential());
+        entry.updated_at = "9999-12-31T22:59:59-01:00".to_string();
+
+        let bytes = save_vault_bytes(&vault_password, &meta, &[entry]).expect("write vault");
+        let (opened, entries) = open_vault_bytes(&bytes, &vault_password).expect("read vault");
+        let expected = "9999-12-31T23:59:59+00:00";
+        assert_eq!(opened.modified_at, expected);
+        assert_eq!(entries[0].updated_at, expected);
+
+        let saved = save_vault_bytes(&vault_password, &opened, &entries).expect("save again");
+        let (reopened, entries) = open_vault_bytes(&saved, &vault_password).expect("reopen vault");
+        assert_eq!(reopened.modified_at, expected);
+        assert_eq!(entries[0].updated_at, expected);
     }
 
     #[test]
