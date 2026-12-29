@@ -1,14 +1,13 @@
-use chrono::Utc;
 use uuid::Uuid;
 use zeroize::Zeroize;
 
-use crate::types::{EntryRevision, VaultEntry};
+use crate::types::{now_rfc3339, EntryRevision, VaultEntry};
 
 pub const DEFAULT_ENTRY_REVISION_LIMIT: usize = 5;
 pub const MAX_ENTRY_REVISION_LIMIT: usize = 25;
 
 pub fn create_entry(title: &str, username: &str, password: &str) -> VaultEntry {
-    let now = Utc::now().to_rfc3339();
+    let now = now_rfc3339();
 
     VaultEntry {
         id: Uuid::new_v4().to_string(),
@@ -45,7 +44,7 @@ pub fn update_entry_with_revision_limit(
     patch: EntryPatch,
     revision_limit: usize,
 ) {
-    let updated_at = Utc::now().to_rfc3339();
+    let updated_at = now_rfc3339();
     let should_capture_revision = patch_changes_entry(entry, &patch);
 
     if should_capture_revision {

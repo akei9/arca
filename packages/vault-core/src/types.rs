@@ -1,5 +1,6 @@
 use core::fmt;
 
+use jiff::{tz::Offset, Timestamp};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -77,9 +78,15 @@ pub struct VaultMeta {
     pub modified_at: String,
 }
 
+pub(crate) fn now_rfc3339() -> String {
+    Timestamp::now()
+        .display_with_offset(Offset::UTC)
+        .to_string()
+}
+
 impl VaultMeta {
     pub fn mark_modified_now(&mut self) {
-        self.modified_at = chrono::Utc::now().to_rfc3339();
+        self.modified_at = now_rfc3339();
     }
 }
 
@@ -142,7 +149,7 @@ mod tests {
         meta.mark_modified_now();
 
         assert_ne!(meta.modified_at, meta.created_at);
-        assert!(chrono::DateTime::parse_from_rfc3339(&meta.modified_at).is_ok());
+        assert!(meta.modified_at.parse::<jiff::Timestamp>().is_ok());
     }
 
     #[test]

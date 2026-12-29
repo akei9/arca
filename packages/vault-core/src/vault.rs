@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{Cursor, ErrorKind};
 use std::path::Path;
 
-use chrono::{DateTime, NaiveDateTime, Utc};
+use jiff::{fmt::temporal::Pieces, SignedDuration};
 use keepass::config::{DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig};
 use keepass::db::{Entry as KeepassEntry, EntryId, EntryMut};
 use keepass::error::{DatabaseKeyError, DatabaseOpenError, DatabaseSaveError};
@@ -10,7 +10,7 @@ use keepass::{Database, DatabaseKey};
 use uuid::Uuid;
 
 use crate::error::VaultError;
-use crate::types::{EntryRevision, VaultEntry, VaultMeta};
+use crate::types::{now_rfc3339, EntryRevision, VaultEntry, VaultMeta};
 
 mod file;
 pub use file::VaultFileSnapshot;
@@ -173,7 +173,7 @@ pub fn save_vault_bytes(
 }
 
 fn new_vault_meta(name: &str) -> VaultMeta {
-    let now = Utc::now().to_rfc3339();
+    let now = now_rfc3339();
 
     VaultMeta {
         name: name.to_string(),
@@ -186,14 +186,14 @@ fn database_from_entries(meta: &VaultMeta, entries: &[VaultEntry]) -> Result<Dat
     let mut database = Database::with_config(arca_database_config());
     database.meta.generator = Some("Arca vault-core".to_string());
     database.meta.database_name = Some(meta.name.clone());
-    database.meta.database_name_changed = Some(parse_rfc3339(&meta.modified_at)?);
-    database.meta.settings_changed = Some(parse_rfc3339(&meta.modified_at)?);
+    database.meta.database_name_changed = Some(to_keepass_time(&meta.modified_at)?);
+    database.meta.settings_changed = Some(to_keepass_time(&meta.modified_at)?);
 
     {
         let mut root = database.root_mut();
         root.name = meta.name.clone();
-        root.times.creation = Some(parse_rfc3339(&meta.created_at)?);
-        root.times.last_modification = Some(parse_rfc3339(&meta.modified_at)?);
+        root.times.creation = Some(to_keepass_time(&meta.created_at)?);
+        root.times.last_modification = Some(to_keepass_time(&meta.modified_at)?);
 
         for entry in entries {
             let id = EntryId::from_uuid(
@@ -234,28 +234,28 @@ fn populate_keepass_entry(
     }
 
     keepass_entry.tags = entry.tags.clone();
-    keepass_entry.times.creation = Some(parse_rfc3339(&entry.created_at)?);
-    keepass_entry.times.last_modification = Some(parse_rfc3339(&entry.updated_at)?);
-    keepass_entry.times.last_access = Some(parse_rfc3339(&entry.updated_at)?);
-    keepass_entry.times.location_changed = Some(parse_rfc3339(&entry.created_at)?);
+    keepass_entry.times.creation = Some(to_keepass_time(&entry.created_at)?);
+    keepass_entry.times.last_modification = Some(to_keepass_time(&entry.updated_at)?);
+    keepass_entry.times.last_access = Some(to_keepass_time(&entry.updated_at)?);
+    keepass_entry.times.location_changed = Some(to_keepass_time(&entry.created_at)?);
 
     Ok(())
 }
 
 fn meta_from_database(database: &Database) -> VaultMeta {
-    let now = Utc::now().to_rfc3339();
+    let now = now_rfc3339();
     let root = database.root();
     let created_at = root
         .times
         .creation
         .as_ref()
-        .map(naive_to_rfc3339)
+        .map(from_keepass_time)
         .unwrap_or_else(|| now.clone());
     let modified_at = root
         .times
         .last_modification
         .as_ref()
-        .map(naive_to_rfc3339)
+        .map(from_keepass_time)
         .unwrap_or(now);
 
     VaultMeta {
@@ -277,18 +277,18 @@ fn entries_from_database(database: &Database) -> Result<Vec<VaultEntry>, VaultEr
 }
 
 fn vault_entry_from_keepass_entry(entry: &KeepassEntry) -> Result<VaultEntry, VaultError> {
-    let now = Utc::now().to_rfc3339();
+    let now = now_rfc3339();
     let created_at = entry
         .times
         .creation
         .as_ref()
-        .map(naive_to_rfc3339)
+        .map(from_keepass_time)
         .unwrap_or_else(|| now.clone());
     let updated_at = entry
         .times
         .last_modification
         .as_ref()
-        .map(naive_to_rfc3339)
+        .map(from_keepass_time)
         .unwrap_or(now);
 
     Ok(VaultEntry {
@@ -323,14 +323,40 @@ fn optional_string(value: Option<&str>) -> Option<String> {
         .map(std::string::ToString::to_string)
 }
 
-fn parse_rfc3339(value: &str) -> Result<NaiveDateTime, VaultError> {
-    DateTime::parse_from_rfc3339(value)
-        .map(|datetime| datetime.naive_utc())
-        .map_err(|error| VaultError::SerializationError(error.to_string()))
+// KeePass 0.17 exposes UTC civil times without re-exporting their type.
+// Apply the offset directly to the civil time. Jiff's Timestamp reserves
+// space for every possible offset and cannot represent the end of year 9999.
+fn to_keepass_time<T: std::str::FromStr>(value: &str) -> Result<T, VaultError> {
+    let parts = Pieces::parse(value).map_err(|_| invalid_timestamp())?;
+    let time = parts.time().ok_or_else(invalid_timestamp)?;
+    let offset = parts.to_numeric_offset().ok_or_else(invalid_timestamp)?;
+    if offset.seconds() % 60 != 0 {
+        return Err(invalid_timestamp());
+    }
+    let utc = parts
+        .date()
+        .to_datetime(time)
+        .checked_sub(SignedDuration::from_secs(i64::from(offset.seconds())))
+        .map_err(|_| invalid_timestamp())?;
+
+    // Jiff reads RFC 3339 leap seconds as :59. The minute-aligned offset
+    // changes the date and minute, but preserves the original seconds field.
+    let civil = if value.get(16..19) == Some(":60") {
+        utc.strftime("%FT%H:%M:60%.f").to_string()
+    } else {
+        utc.to_string()
+    };
+    civil.parse().map_err(|_| invalid_timestamp())
 }
 
-fn naive_to_rfc3339(value: &NaiveDateTime) -> String {
-    DateTime::<Utc>::from_naive_utc_and_offset(*value, Utc).to_rfc3339()
+fn from_keepass_time(value: &impl std::fmt::Display) -> String {
+    // KeePass civil times are already UTC. Preserve the seconds verbatim,
+    // including KDBX3 leap seconds, when converting the separator to RFC 3339.
+    format!("{value}+00:00").replacen(' ', "T", 1)
+}
+
+fn invalid_timestamp() -> VaultError {
+    VaultError::SerializationError("Invalid vault timestamp".to_string())
 }
 
 fn map_open_error(error: DatabaseOpenError) -> VaultError {
@@ -436,6 +462,66 @@ mod tests {
     }
 
     #[test]
+    fn keepass_time_requires_an_explicit_minute_aligned_offset() {
+        for value in ["2024-01-01T12:00:00", "2024-01-01T12:00:00+01:00:30"] {
+            let mut meta = super::new_vault_meta("Invalid timestamp");
+            meta.created_at = value.to_string();
+            assert!(matches!(
+                super::database_from_entries(&meta, &[]),
+                Err(VaultError::SerializationError(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn keepass_leap_second_survives_import_and_export() {
+        // KDBX3 uses ISO timestamps. Exercise the exact civil type supplied by
+        // KeePass before KDBX4 encodes timestamps as whole seconds.
+        let mut database = Database::with_config(super::arca_database_config());
+        database.root_mut().times.creation = Some(
+            "2016-12-31T23:59:60"
+                .parse()
+                .expect("valid KeePass leap second"),
+        );
+        let mut meta = super::meta_from_database(&database);
+        assert_eq!(meta.created_at, "2016-12-31T23:59:60+00:00");
+
+        meta.modified_at = "2017-01-01T00:59:60+01:00".to_string();
+        let exported = super::database_from_entries(&meta, &[]).expect("export leap second");
+        let leap = database.root().times.creation;
+        assert_eq!(exported.root().times.creation, leap);
+        assert_eq!(exported.root().times.last_modification, leap);
+
+        // KDBX4 stores elapsed whole seconds. Its wire representation maps
+        // :60 to the next minute, just as the original KeePass writer did.
+        let vault_password = test_vault_password();
+        let bytes = save_vault_bytes(&vault_password, &meta, &[]).expect("save leap second");
+        let (reopened, _) = open_vault_bytes(&bytes, &vault_password).expect("open leap second");
+        assert_eq!(reopened.created_at, "2017-01-01T00:00:00+00:00");
+        assert_eq!(reopened.modified_at, reopened.created_at);
+    }
+
+    #[test]
+    fn keepass_final_second_of_year_9999_survives_open_save_and_reopen() {
+        let vault_password = test_vault_password();
+        let mut meta = super::new_vault_meta("Timestamp compatibility");
+        meta.modified_at = "9999-12-31T23:59:59Z".to_string();
+        let mut entry = create_entry("Timestamp test", "", &test_entry_credential());
+        entry.updated_at = "9999-12-31T22:59:59-01:00".to_string();
+
+        let bytes = save_vault_bytes(&vault_password, &meta, &[entry]).expect("write vault");
+        let (opened, entries) = open_vault_bytes(&bytes, &vault_password).expect("read vault");
+        let expected = "9999-12-31T23:59:59+00:00";
+        assert_eq!(opened.modified_at, expected);
+        assert_eq!(entries[0].updated_at, expected);
+
+        let saved = save_vault_bytes(&vault_password, &opened, &entries).expect("save again");
+        let (reopened, entries) = open_vault_bytes(&saved, &vault_password).expect("reopen vault");
+        assert_eq!(reopened.modified_at, expected);
+        assert_eq!(entries[0].updated_at, expected);
+    }
+
+    #[test]
     fn byte_vault_round_trip_uses_the_existing_kdbx_contract() {
         let vault_password = test_vault_password();
         let entry_password = test_entry_credential();
@@ -447,15 +533,20 @@ mod tests {
         assert_eq!(opened_meta.name, "TEST_VAULT");
         assert!(entries.is_empty());
 
-        meta.modified_at = "2026-09-16T00:00:00+00:00".to_string();
-        let entry = create_entry("GitHub", "arca", &entry_password);
+        meta.modified_at = "2026-09-16T01:30:00+01:30".to_string();
+        let mut entry = create_entry("GitHub", "arca", &entry_password);
+        entry.created_at = "1969-12-31T23:59:59Z".to_string();
+        entry.updated_at = "2024-02-29T23:30:00-03:00".to_string();
         let saved_vault = save_vault_bytes(&vault_password, &meta, std::slice::from_ref(&entry))
             .expect("byte vault should save");
         let (saved_meta, saved_entries) = open_vault_bytes(&saved_vault, &vault_password)
             .expect("saved byte vault should decrypt");
 
         assert_eq!(saved_meta.name, meta.name);
+        assert_eq!(saved_meta.modified_at, "2026-09-16T00:00:00+00:00");
         assert_eq!(saved_entries.len(), 1);
+        assert_eq!(saved_entries[0].created_at, "1969-12-31T23:59:59+00:00");
+        assert_eq!(saved_entries[0].updated_at, "2024-03-01T02:30:00+00:00");
         assert_eq!(saved_entries[0].id, entry.id);
         assert_eq!(saved_entries[0].title, entry.title);
         assert_eq!(saved_entries[0].username, entry.username);
