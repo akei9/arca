@@ -22,7 +22,7 @@ use core::fmt;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{tz::Offset, SignedDuration, Timestamp};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -617,7 +617,7 @@ impl MobileVaultSession {
     pub fn audit_findings(&mut self) -> Result<Vec<AuditFinding>, ApiError> {
         self.client.authorize(ApiOperation::AuditVault)?;
         let unlocked = self.unlocked()?;
-        Ok(build_audit_findings(&unlocked.entries, Utc::now()))
+        Ok(build_audit_findings(&unlocked.entries, Timestamp::now()))
     }
 
     pub fn reveal_secret(&mut self, entry_id: &str) -> Result<RevealedSecret, ApiError> {
@@ -936,9 +936,9 @@ fn mobile_summary(meta: &VaultMeta, entry_count: usize) -> MobileVaultSummary {
 }
 
 const MIN_STRONG_PASSWORD_LENGTH: usize = 12;
-const STALE_ENTRY_DAYS: i64 = 180;
+const STALE_ENTRY_AGE: SignedDuration = SignedDuration::from_hours(180 * 24);
 
-fn build_audit_findings(entries: &[VaultEntry], now: DateTime<Utc>) -> Vec<AuditFinding> {
+fn build_audit_findings(entries: &[VaultEntry], now: Timestamp) -> Vec<AuditFinding> {
     let auditable: Vec<_> = entries
         .iter()
         .filter(|entry| normalize(entry.collection.as_deref().unwrap_or_default()) != "archive")
@@ -1106,10 +1106,10 @@ fn is_http_url(value: &str) -> bool {
         .unwrap_or_else(|_| normalize(value).starts_with("http://"))
 }
 
-fn stale_date(updated_at: &str, now: DateTime<Utc>) -> Option<String> {
-    let updated = DateTime::parse_from_rfc3339(updated_at).ok()?;
-    (now.signed_duration_since(updated.with_timezone(&Utc)) > Duration::days(STALE_ENTRY_DAYS))
-        .then(|| updated.with_timezone(&Utc).date_naive().to_string())
+fn stale_date(updated_at: &str, now: Timestamp) -> Option<String> {
+    let updated = updated_at.parse::<Timestamp>().ok()?;
+    (now.duration_since(updated) > STALE_ENTRY_AGE)
+        .then(|| Offset::UTC.to_datetime(updated).date().to_string())
 }
 
 fn audit_severity_rank(severity: &AuditSeverity) -> u8 {
@@ -1175,8 +1175,6 @@ pub fn failure_action(code: ErrorCode) -> MobileFailureAction {
 mod tests {
     use std::sync::OnceLock;
     use std::time::{SystemTime, UNIX_EPOCH};
-
-    use chrono::TimeZone;
 
     use super::*;
     use crate::{GeneratedSecret, RevealedSecret};
@@ -1364,15 +1362,12 @@ mod tests {
         second.url = Some("HTTP://PRIVATE.EXAMPLE.TEST/account/#private".to_string());
         let mut archived = audit_entry("entry-archived", &inspected_secret);
         archived.collection = Some(" Archive ".to_string());
-        let now = Utc
-            .with_ymd_and_hms(2026, 9, 19, 0, 0, 0)
-            .single()
-            .expect("test timestamp should be valid");
+        let now: Timestamp = "2026-09-19T00:00:00Z".parse().expect("valid audit time");
         let healthy_secret = unique_test_secret();
         let mut missing_url = audit_entry("entry-missing-url", &healthy_secret);
         missing_url.collection = Some("work".to_string());
         missing_url.tags = vec!["reviewed".to_string()];
-        missing_url.updated_at = now.to_rfc3339();
+        missing_url.updated_at = now.to_string();
 
         let findings = build_audit_findings(&[first, second, archived, missing_url], now);
 
@@ -1427,16 +1422,18 @@ mod tests {
 
     #[test]
     fn stale_audit_boundary_uses_a_deterministic_strict_cutoff() {
-        let now = Utc
-            .with_ymd_and_hms(2026, 9, 19, 0, 0, 0)
-            .single()
-            .expect("test timestamp should be valid");
-        let boundary = now - Duration::days(STALE_ENTRY_DAYS);
-        let stale = boundary - Duration::seconds(1);
+        let now: Timestamp = "2026-09-19T00:00:00Z".parse().expect("valid audit time");
+        let boundary = now - STALE_ENTRY_AGE;
+        let stale = boundary - SignedDuration::from_secs(1);
 
-        assert_eq!(stale_date(&boundary.to_rfc3339(), now), None);
+        assert_eq!(stale_date(&boundary.to_string(), now), None);
+        assert_eq!(stale_date("2026-03-23T01:00:00+01:00", now), None);
         assert_eq!(
-            stale_date(&stale.to_rfc3339(), now).as_deref(),
+            stale_date("2026-03-23T00:59:59.999999999+01:00", now).as_deref(),
+            Some("2026-03-22")
+        );
+        assert_eq!(
+            stale_date(&stale.to_string(), now).as_deref(),
             Some("2026-03-22")
         );
         assert_eq!(stale_date("not-a-timestamp", now), None);

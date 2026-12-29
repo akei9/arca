@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{Cursor, ErrorKind};
 use std::path::Path;
 
-use chrono::{DateTime, NaiveDateTime, Utc};
+use jiff::{civil::DateTime, tz::Offset, Timestamp};
 use keepass::config::{DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig};
 use keepass::db::{Entry as KeepassEntry, EntryId, EntryMut};
 use keepass::error::{DatabaseKeyError, DatabaseOpenError, DatabaseSaveError};
@@ -10,7 +10,7 @@ use keepass::{Database, DatabaseKey};
 use uuid::Uuid;
 
 use crate::error::VaultError;
-use crate::types::{EntryRevision, VaultEntry, VaultMeta};
+use crate::types::{now_rfc3339, EntryRevision, VaultEntry, VaultMeta};
 
 mod file;
 pub use file::VaultFileSnapshot;
@@ -96,7 +96,7 @@ fn open_vault_reader(
 ) -> Result<(VaultMeta, Vec<VaultEntry>), VaultError> {
     let key = DatabaseKey::new().with_password(password);
     let database = Database::open(reader, key).map_err(map_open_error)?;
-    let meta = meta_from_database(&database);
+    let meta = meta_from_database(&database)?;
     let entries = entries_from_database(&database)?;
 
     Ok((meta, entries))
@@ -173,7 +173,7 @@ pub fn save_vault_bytes(
 }
 
 fn new_vault_meta(name: &str) -> VaultMeta {
-    let now = Utc::now().to_rfc3339();
+    let now = now_rfc3339();
 
     VaultMeta {
         name: name.to_string(),
@@ -186,14 +186,14 @@ fn database_from_entries(meta: &VaultMeta, entries: &[VaultEntry]) -> Result<Dat
     let mut database = Database::with_config(arca_database_config());
     database.meta.generator = Some("Arca vault-core".to_string());
     database.meta.database_name = Some(meta.name.clone());
-    database.meta.database_name_changed = Some(parse_rfc3339(&meta.modified_at)?);
-    database.meta.settings_changed = Some(parse_rfc3339(&meta.modified_at)?);
+    database.meta.database_name_changed = Some(to_keepass_time(&meta.modified_at)?);
+    database.meta.settings_changed = Some(to_keepass_time(&meta.modified_at)?);
 
     {
         let mut root = database.root_mut();
         root.name = meta.name.clone();
-        root.times.creation = Some(parse_rfc3339(&meta.created_at)?);
-        root.times.last_modification = Some(parse_rfc3339(&meta.modified_at)?);
+        root.times.creation = Some(to_keepass_time(&meta.created_at)?);
+        root.times.last_modification = Some(to_keepass_time(&meta.modified_at)?);
 
         for entry in entries {
             let id = EntryId::from_uuid(
@@ -234,31 +234,33 @@ fn populate_keepass_entry(
     }
 
     keepass_entry.tags = entry.tags.clone();
-    keepass_entry.times.creation = Some(parse_rfc3339(&entry.created_at)?);
-    keepass_entry.times.last_modification = Some(parse_rfc3339(&entry.updated_at)?);
-    keepass_entry.times.last_access = Some(parse_rfc3339(&entry.updated_at)?);
-    keepass_entry.times.location_changed = Some(parse_rfc3339(&entry.created_at)?);
+    keepass_entry.times.creation = Some(to_keepass_time(&entry.created_at)?);
+    keepass_entry.times.last_modification = Some(to_keepass_time(&entry.updated_at)?);
+    keepass_entry.times.last_access = Some(to_keepass_time(&entry.updated_at)?);
+    keepass_entry.times.location_changed = Some(to_keepass_time(&entry.created_at)?);
 
     Ok(())
 }
 
-fn meta_from_database(database: &Database) -> VaultMeta {
-    let now = Utc::now().to_rfc3339();
+fn meta_from_database(database: &Database) -> Result<VaultMeta, VaultError> {
+    let now = now_rfc3339();
     let root = database.root();
     let created_at = root
         .times
         .creation
         .as_ref()
-        .map(naive_to_rfc3339)
+        .map(from_keepass_time)
+        .transpose()?
         .unwrap_or_else(|| now.clone());
     let modified_at = root
         .times
         .last_modification
         .as_ref()
-        .map(naive_to_rfc3339)
+        .map(from_keepass_time)
+        .transpose()?
         .unwrap_or(now);
 
-    VaultMeta {
+    Ok(VaultMeta {
         name: database
             .meta
             .database_name
@@ -266,7 +268,7 @@ fn meta_from_database(database: &Database) -> VaultMeta {
             .unwrap_or_else(|| root.name.clone()),
         created_at,
         modified_at,
-    }
+    })
 }
 
 fn entries_from_database(database: &Database) -> Result<Vec<VaultEntry>, VaultError> {
@@ -277,18 +279,20 @@ fn entries_from_database(database: &Database) -> Result<Vec<VaultEntry>, VaultEr
 }
 
 fn vault_entry_from_keepass_entry(entry: &KeepassEntry) -> Result<VaultEntry, VaultError> {
-    let now = Utc::now().to_rfc3339();
+    let now = now_rfc3339();
     let created_at = entry
         .times
         .creation
         .as_ref()
-        .map(naive_to_rfc3339)
+        .map(from_keepass_time)
+        .transpose()?
         .unwrap_or_else(|| now.clone());
     let updated_at = entry
         .times
         .last_modification
         .as_ref()
-        .map(naive_to_rfc3339)
+        .map(from_keepass_time)
+        .transpose()?
         .unwrap_or(now);
 
     Ok(VaultEntry {
@@ -323,14 +327,32 @@ fn optional_string(value: Option<&str>) -> Option<String> {
         .map(std::string::ToString::to_string)
 }
 
-fn parse_rfc3339(value: &str) -> Result<NaiveDateTime, VaultError> {
-    DateTime::parse_from_rfc3339(value)
-        .map(|datetime| datetime.naive_utc())
-        .map_err(|error| VaultError::SerializationError(error.to_string()))
+// KeePass 0.17 exposes its UTC civil timestamps through fields without
+// re-exporting their type. Keep the temporary text conversion at this boundary.
+fn to_keepass_time<T: std::str::FromStr>(value: &str) -> Result<T, VaultError> {
+    let timestamp = value
+        .parse::<Timestamp>()
+        .map_err(|_| invalid_timestamp())?;
+    Offset::UTC
+        .to_datetime(timestamp)
+        .to_string()
+        .parse()
+        .map_err(|_| invalid_timestamp())
 }
 
-fn naive_to_rfc3339(value: &NaiveDateTime) -> String {
-    DateTime::<Utc>::from_naive_utc_and_offset(*value, Utc).to_rfc3339()
+fn from_keepass_time(value: &impl std::fmt::Display) -> Result<String, VaultError> {
+    let utc = value
+        .to_string()
+        .parse::<DateTime>()
+        .map_err(|_| invalid_timestamp())?;
+    let timestamp = Offset::UTC
+        .to_timestamp(utc)
+        .map_err(|_| invalid_timestamp())?;
+    Ok(timestamp.display_with_offset(Offset::UTC).to_string())
+}
+
+fn invalid_timestamp() -> VaultError {
+    VaultError::SerializationError("Invalid vault timestamp".to_string())
 }
 
 fn map_open_error(error: DatabaseOpenError) -> VaultError {
@@ -447,15 +469,20 @@ mod tests {
         assert_eq!(opened_meta.name, "TEST_VAULT");
         assert!(entries.is_empty());
 
-        meta.modified_at = "2026-09-16T00:00:00+00:00".to_string();
-        let entry = create_entry("GitHub", "arca", &entry_password);
+        meta.modified_at = "2026-09-16T01:30:00+01:30".to_string();
+        let mut entry = create_entry("GitHub", "arca", &entry_password);
+        entry.created_at = "1969-12-31T23:59:59Z".to_string();
+        entry.updated_at = "2024-02-29T23:30:00-03:00".to_string();
         let saved_vault = save_vault_bytes(&vault_password, &meta, std::slice::from_ref(&entry))
             .expect("byte vault should save");
         let (saved_meta, saved_entries) = open_vault_bytes(&saved_vault, &vault_password)
             .expect("saved byte vault should decrypt");
 
         assert_eq!(saved_meta.name, meta.name);
+        assert_eq!(saved_meta.modified_at, "2026-09-16T00:00:00+00:00");
         assert_eq!(saved_entries.len(), 1);
+        assert_eq!(saved_entries[0].created_at, "1969-12-31T23:59:59+00:00");
+        assert_eq!(saved_entries[0].updated_at, "2024-03-01T02:30:00+00:00");
         assert_eq!(saved_entries[0].id, entry.id);
         assert_eq!(saved_entries[0].title, entry.title);
         assert_eq!(saved_entries[0].username, entry.username);
