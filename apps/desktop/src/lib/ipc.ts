@@ -263,6 +263,10 @@ interface IpcCommandMap {
     args: { query: string };
     result: EntryDto[];
   };
+  audit_vault: {
+    args: undefined;
+    result: AuditFindingDto[];
+  };
   suggest_paths: {
     args: { partial: string };
     result: PathSuggestion[];
@@ -402,6 +406,11 @@ export function deleteEntry(id: string): Promise<void> {
 /** Searches entries and returns metadata-only entry views. */
 export function searchEntries(query: string): Promise<EntryDto[]> {
   return invokeCommand('search_entries', { query });
+}
+
+/** Audits the active vault in Rust. Findings never contain a password. */
+export function auditVault(): Promise<AuditFindingDto[]> {
+  return invokeCommand('audit_vault');
 }
 
 /** Suggests local filesystem paths for vault selection. */

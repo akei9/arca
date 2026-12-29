@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import { AUDIT_FINDING_COPY, type AuditFinding, type AuditFindingTitle, type AuditSeverity } from '../../audit';
+  import { AUDIT_FINDING_COPY, type AuditFinding } from '../../audit';
+  import type { AuditFindingKind } from '../../ipc';
   import { isEditableTarget } from '../../keyboard';
   import { getAuditState, refreshAuditState } from '../../stores/audit.svelte';
   import { uiState } from '../../stores/ui.svelte';
@@ -9,18 +10,23 @@
 
   type AuditBucket = 'weak' | 'reused' | 'aging' | 'review';
 
+  const UNFINISHED = {
+    pending: { headline: 'checking the vault.', summary: 'This takes a moment.' },
+    failed: {
+      headline: 'audit unavailable.',
+      summary: 'Arca could not check this vault. Open this tab again to retry.',
+    },
+  };
+
   let activeFindingKey = $state('');
 
   const auditState = $derived(getAuditState());
-  const auditInputFingerprint = $derived(
-    `${vaultState.vaultPath}::${vaultState.entries
-      .map((entry) => `${entry.id}:${entry.updatedAt}:${entry.revisionCount}`)
-      .join('|')}`,
-  );
-  const score = $derived(Number(auditState.score));
-  const weakCount = $derived(countBySeverity('high'));
-  const reusedCount = $derived(countByTitle('reused_password'));
-  const agingCount = $derived(countByTitle('stale_entry'));
+  const ready = $derived(auditState.status === 'ready');
+  const unfinished = $derived(auditState.status === 'ready' ? null : UNFINISHED[auditState.status]);
+  const score = $derived(ready ? Number(auditState.score) : 0);
+  const weakCount = $derived(countByKind('weakPassword'));
+  const reusedCount = $derived(countByKind('reusedPassword'));
+  const agingCount = $derived(countByKind('staleEntry'));
   const reviewCount = $derived(Math.max(0, auditState.findingCount - weakCount - reusedCount - agingCount));
   const scoreColor = $derived(score >= 85 ? 'var(--vault)' : score >= 65 ? '#D7833F' : 'var(--accent)');
   const findingPositions = $derived(
@@ -48,17 +54,6 @@
   );
 
   $effect(() => {
-    if (auditInputFingerprint !== undefined && !vaultState.locked) {
-      void refreshAuditState().catch(() => {
-        uiState.notification = {
-          kind: 'error',
-          message: 'Unable to refresh audit findings',
-        };
-      });
-    }
-  });
-
-  $effect(() => {
     if (auditState.findings.length === 0) {
       activeFindingKey = '';
       return;
@@ -76,6 +71,8 @@
   });
 
   onMount(() => {
+    void refreshAuditState();
+
     function handleKeydown(event: KeyboardEvent) {
       const key = event.key.toLowerCase();
 
@@ -157,57 +154,42 @@
     }
   }
 
-  function countByTitle(title: AuditFindingTitle): number {
-    return auditState.findings.filter((finding) => finding.title === title).length;
+  function countByKind(kind: AuditFindingKind): number {
+    return auditState.findings.filter((finding) => finding.kind === kind).length;
   }
 
-  function countBySeverity(severity: AuditSeverity): number {
-    return auditState.findings.filter((finding) => finding.severity === severity).length;
-  }
-
-  function findingBucket(title: AuditFindingTitle): AuditBucket {
-    switch (title) {
-      case 'weak_password':
+  function findingBucket(kind: AuditFindingKind): AuditBucket {
+    switch (kind) {
+      case 'weakPassword':
         return 'weak';
-      case 'reused_password':
+      case 'reusedPassword':
         return 'reused';
-      case 'stale_entry':
+      case 'staleEntry':
         return 'aging';
       default:
         return 'review';
     }
   }
 
-  function bucketDotClass(title: AuditFindingTitle): string {
-    return `row__sev row__sev--${findingBucket(title)}`;
+  function bucketDotClass(kind: AuditFindingKind): string {
+    return `row__sev row__sev--${findingBucket(kind)}`;
   }
 
-  function bucketTagClass(title: AuditFindingTitle): string {
-    return `audit-tag audit-tag--${findingBucket(title)}`;
-  }
-
-  function bucketLabel(title: AuditFindingTitle): string {
-    return findingBucket(title);
+  function bucketTagClass(kind: AuditFindingKind): string {
+    return `audit-tag audit-tag--${findingBucket(kind)}`;
   }
 
   function findingMarker(finding: AuditFinding): string {
     return `#${findingPositions.get(finding.key) ?? 0}`;
   }
 
-  function findingTitle(title: keyof typeof AUDIT_FINDING_COPY): string {
-    return AUDIT_FINDING_COPY[title].label;
-  }
-
-  function findingAction(title: keyof typeof AUDIT_FINDING_COPY): string {
-    return AUDIT_FINDING_COPY[title].action;
-  }
-
-  function findingMeta(meta: string): string {
-    return meta.replaceAll('_', ' ');
-  }
-
   function findingDetails(finding: AuditFinding): string {
-    return `${findingTitle(finding.title)} · ${findingMeta(finding.meta)} · ${findingAction(finding.title)}`;
+    const { label, action } = AUDIT_FINDING_COPY[finding.kind];
+    return `${label} · ${finding.meta.replaceAll('_', ' ')} · ${action}`;
+  }
+
+  function statValue(count: number): string {
+    return ready ? count.toString() : '–';
   }
 </script>
 
@@ -228,31 +210,31 @@
         aria-hidden="true"
       >
         <div class="audit__ring-core">
-          <div class="audit__ring-num">{score}<small>/100</small></div>
+          <div class="audit__ring-num">{statValue(score)}<small>/100</small></div>
         </div>
       </div>
 
       <div class="audit__score-copy">
-        <h3>{headline}</h3>
-        <p>{summary}</p>
+        <h3>{unfinished?.headline ?? headline}</h3>
+        <p>{unfinished?.summary ?? summary}</p>
       </div>
     </div>
 
     <div class="audit__stats">
       <div class="audit__stat audit__stat--weak">
-        <div class="audit__stat-n">{weakCount}</div>
+        <div class="audit__stat-n">{statValue(weakCount)}</div>
         <div class="audit__stat-k">weak</div>
       </div>
       <div class="audit__stat audit__stat--reused">
-        <div class="audit__stat-n">{reusedCount}</div>
+        <div class="audit__stat-n">{statValue(reusedCount)}</div>
         <div class="audit__stat-k">reused</div>
       </div>
       <div class="audit__stat audit__stat--aging">
-        <div class="audit__stat-n">{agingCount}</div>
+        <div class="audit__stat-n">{statValue(agingCount)}</div>
         <div class="audit__stat-k">aging</div>
       </div>
       <div class="audit__stat audit__stat--healthy">
-        <div class="audit__stat-n">{auditState.healthyCount}</div>
+        <div class="audit__stat-n">{statValue(auditState.healthyCount)}</div>
         <div class="audit__stat-k">healthy</div>
       </div>
     </div>
@@ -260,7 +242,7 @@
     <div class="audit__list-title">
       needs attention
       <span class="entries__rule"></span>
-      <span class="entries__count">{auditState.findingCount.toString().padStart(2, '0')}</span>
+      <span class="entries__count">{ready ? auditState.findingCount.toString().padStart(2, '0') : '–'}</span>
     </div>
 
     {#if auditState.findingCount > 0}
@@ -275,7 +257,7 @@
               onclick={() => openEntry(finding.entry)}
             >
               <div class="row__bullet">
-                <span class={bucketDotClass(finding.title)}></span>
+                <span class={bucketDotClass(finding.kind)}></span>
               </div>
               <div class="row__main">
                 <div class="row__title">{finding.entry.title}</div>
@@ -283,13 +265,13 @@
               </div>
               <div class="audit-row__tags">
                 <Tag value={findingMarker(finding)} />
-                <Tag class={bucketTagClass(finding.title)} value={bucketLabel(finding.title)} />
+                <Tag class={bucketTagClass(finding.kind)} value={findingBucket(finding.kind)} />
               </div>
             </button>
           </div>
         {/each}
       </div>
-    {:else}
+    {:else if ready}
       <div class="audit-empty">
         <span>no findings</span>
         <small>vault health checks are clear</small>

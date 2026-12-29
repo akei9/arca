@@ -1,150 +1,54 @@
-import { afterAll, describe, expect, it, vi } from 'vitest';
-import { AUDIT_FINDING_COPY, buildAuditFindings, filterAuditableEntries, scoreAudit } from './audit';
-import type { AuditableEntry } from './audit';
+import { describe, expect, it } from 'vitest';
+import { filterAuditableEntries, joinFindings, scoreAudit } from './audit';
+import type { AuditFindingDto, EntryDto } from './ipc';
 
-const millisecondsPerDay = 1000 * 60 * 60 * 24;
-const referenceTime = new Date('2026-06-22T12:00:00.000Z');
-const fresh = new Date(referenceTime.getTime() - 30 * millisecondsPerDay).toISOString();
-const stale = new Date(referenceTime.getTime() - 181 * millisecondsPerDay).toISOString();
+const timestamp = '2026-06-22T12:00:00.000Z';
 
-vi.useFakeTimers();
-vi.setSystemTime(referenceTime);
-afterAll(() => vi.useRealTimers());
-
-function entry(overrides: Partial<AuditableEntry>): AuditableEntry {
+function entry(id: string, collection: string | null = 'work'): EntryDto {
   return {
-    id: 'entry-id',
+    id,
     title: 'Entry',
     username: 'user',
-    password: null,
-    collection: 'work',
+    collection,
     url: 'https://example.test',
     notes: null,
     tags: ['work'],
-    createdAt: fresh,
-    updatedAt: fresh,
+    createdAt: timestamp,
+    updatedAt: timestamp,
     revisionCount: 0,
-    ...overrides,
   };
 }
 
-describe('buildAuditFindings', () => {
-  it('detects metadata, age, duplicate username, and password findings', () => {
-    const findings = buildAuditFindings([
-      entry({
-        id: 'weak',
-        title: 'Weak',
-        username: 'same-user',
-        password: 'short',
-        url: null,
-        tags: [],
-        updatedAt: stale,
-      }),
-      entry({
-        id: 'reused-a',
-        title: 'Reused A',
-        username: 'same-user',
-        password: 'shared-password-with-length',
-      }),
-      entry({
-        id: 'reused-b',
-        title: 'Reused B',
-        username: 'other-user',
-        password: 'shared-password-with-length',
-      }),
-    ]);
+function weakPassword(entryId: string): AuditFindingDto {
+  return {
+    key: `weak-password:${entryId}`,
+    severity: 'high',
+    kind: 'weakPassword',
+    entryId,
+    meta: 'loaded_secret',
+  };
+}
 
-    expect(findings.map((finding) => finding.title)).toEqual([
-      'reused_password',
-      'reused_password',
-      'weak_password',
-      'duplicate_url',
-      'duplicate_url',
-      'duplicate_username',
-      'duplicate_username',
-      'stale_entry',
-      'missing_url',
-      'untagged',
-    ]);
-  });
-
-  it('detects local URL and organization hygiene findings', () => {
-    const findings = buildAuditFindings([
-      entry({
-        id: 'http-a',
-        title: 'HTTP A',
-        username: 'http-a-user',
-        url: 'http://example.test/login?session=ignored',
-        collection: null,
-      }),
-      entry({
-        id: 'http-b',
-        title: 'HTTP B',
-        username: 'http-b-user',
-        url: 'http://example.test/login',
-      }),
-    ]);
-
-    expect(findings.map((finding) => finding.title)).toEqual([
-      'duplicate_url',
-      'duplicate_url',
-      'insecure_url',
-      'insecure_url',
-      'missing_collection',
-    ]);
-  });
-
-  it('keeps plaintext passwords out of passive finding text', () => {
-    const secret = 'shared-password-with-length';
-    const findings = buildAuditFindings([
-      entry({ id: 'first', password: secret }),
-      entry({ id: 'second', password: secret }),
-    ]);
-
-    for (const finding of findings) {
-      expect(finding.key).not.toContain(secret);
-      expect(finding.title).not.toContain(secret);
-      expect(finding.meta).not.toContain(secret);
-      expect(AUDIT_FINDING_COPY[finding.title].label).not.toContain(secret);
-      expect(AUDIT_FINDING_COPY[finding.title].action).not.toContain(secret);
-      expect('password' in finding.entry).toBe(false);
-      expect(JSON.stringify(finding.entry)).not.toContain(secret);
-    }
-  });
-
-  it('treats reused passwords as high-risk findings', () => {
-    const secret = 'shared-password-with-length';
-    const findings = buildAuditFindings([
-      entry({ id: 'first', password: secret }),
-      entry({ id: 'second', password: secret }),
-    ]);
-
-    expect(findings.filter((finding) => finding.title === 'reused_password')).toEqual([
-      expect.objectContaining({ severity: 'high', meta: 'loaded_secret' }),
-      expect.objectContaining({ severity: 'high', meta: 'loaded_secret' }),
-    ]);
-  });
-
-  it('excludes archived entries from audit scope', () => {
-    const entries = [
-      entry({ id: 'active', collection: 'work' }),
-      entry({ id: 'archived', collection: 'archive' }),
-      entry({ id: 'archived-spaced', collection: ' Archive ' }),
-    ];
-
-    expect(filterAuditableEntries(entries).map((auditedEntry) => auditedEntry.id)).toEqual(['active']);
-  });
-
-  it('ignores archived passwords when detecting reused active passwords', () => {
-    const secret = 'shared-password-with-length';
-    const findings = buildAuditFindings(
-      filterAuditableEntries([
-        entry({ id: 'active', password: secret }),
-        entry({ id: 'archived', password: secret, collection: 'archive' }),
-      ]),
+describe('joinFindings', () => {
+  it('attaches the matching entry and keeps the order Rust returned', () => {
+    const findings = joinFindings(
+      [weakPassword('second'), weakPassword('first')],
+      [entry('first'), entry('second')],
     );
 
-    expect(findings.some((finding) => finding.title === 'reused_password')).toBe(false);
+    expect(findings.map((finding) => finding.entry.id)).toEqual(['second', 'first']);
+  });
+
+  it('skips a finding whose entry is no longer in the list', () => {
+    expect(joinFindings([weakPassword('deleted')], [entry('first')])).toEqual([]);
+  });
+});
+
+describe('filterAuditableEntries', () => {
+  it('excludes archived entries from audit scope', () => {
+    const entries = [entry('active'), entry('no-collection', null), entry('archived', ' Archive ')];
+
+    expect(filterAuditableEntries(entries).map(({ id }) => id)).toEqual(['active', 'no-collection']);
   });
 });
 

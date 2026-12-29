@@ -23,6 +23,7 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::Zeroizing;
 
+mod audit;
 pub mod desktop_session;
 mod entry_mapping;
 mod generator;

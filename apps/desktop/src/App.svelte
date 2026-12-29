@@ -16,7 +16,7 @@
   } from './lib/keyboard';
   import { restoreRecentVaults } from './lib/recent-vault';
   import { lockCurrentVault, NATIVE_AUTO_LOCK_EVENT, syncNativeVaultLock } from './lib/session';
-  import { getAuditState } from './lib/stores/audit.svelte';
+  import { getAuditState, refreshAuditState } from './lib/stores/audit.svelte';
   import { loadRuntimeSettings, runtimeSettings } from './lib/stores/settings.svelte';
   import { clearEntryDraft, vaultState } from './lib/stores/vault.svelte';
   import { loadThemePreference, uiState, type ViewName } from './lib/stores/ui.svelte';
@@ -40,7 +40,7 @@
   const tabItems = $derived<TabItem[]>([
     { key: 'vault', label: 'vault', count: vaultState.entries.length },
     { key: 'generate', label: 'generate' },
-    { key: 'audit', label: 'audit', count: auditState.findingCount },
+    { key: 'audit', label: 'audit', count: auditState.status === 'ready' ? auditState.findingCount : null },
     { key: 'settings', label: 'settings' },
   ]);
 
@@ -65,7 +65,9 @@
   );
   const unlockedStatusPill = $derived(
     activeTab === 'audit'
-      ? `${auditState.healthyCount}/${auditState.entryCount}`
+      ? auditState.status === 'ready'
+        ? `${auditState.healthyCount}/${auditState.entryCount}`
+        : 'AUDIT'
       : activeTab === 'vault'
         ? 'VIEWING'
         : activeTab === 'generate'
@@ -122,7 +124,9 @@
                   ? `vault unavailable · ${modLabel} + o open vault · ${modLabel} + l path`
                   : `${vaultState.rememberedVaultDisplayName || 'vault'} · ↵ unlock · ${modLabel} + o open vault · ${modLabel} + n new vault · ${modLabel} + l path`
       : activeTab === 'audit'
-        ? `audit · ${auditState.flaggedEntryCount} flagged`
+        ? auditState.status === 'ready'
+          ? `audit · ${auditState.flaggedEntryCount} flagged`
+          : 'audit'
         : activeTab === 'generate'
           ? 'generator · R generate · V reveal · C copy · U use'
           : activeTab === 'settings'
@@ -389,6 +393,10 @@
       // Catch a lock that occurred while the unlock response was being rendered.
       void syncNativeVaultLock();
     }
+  });
+
+  $effect(() => {
+    void refreshAuditState();
   });
 
   $effect(() => {

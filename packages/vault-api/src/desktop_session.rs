@@ -9,15 +9,17 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
+use chrono::Utc;
 use vault_core::entry as core_entry;
 use vault_core::vault::{self as core_vault, VaultFileSnapshot};
 use vault_core::{VaultEntry, VaultError, VaultMeta};
 use zeroize::Zeroizing;
 
+use crate::audit::build_audit_findings;
 use crate::entry_mapping::{entry_from_request, entry_patch, entry_view, revision_view};
 use crate::{
-    ApiError, ApiOperation, Capability, ClientKind, CreateEntryRequest, EntryMutation, EntryView,
-    ErrorCode, RevealedSecret, RevisionView, SecretString, VaultSummary,
+    ApiError, ApiOperation, AuditFinding, Capability, ClientKind, CreateEntryRequest,
+    EntryMutation, EntryView, ErrorCode, RevealedSecret, RevisionView, SecretString, VaultSummary,
 };
 
 mod quick_unlock;
@@ -383,6 +385,13 @@ impl DesktopVaultSession {
                 .into_iter()
                 .map(entry_view)
                 .collect())
+        })
+    }
+
+    /// Compute local audit findings without returning inspected passwords.
+    pub fn audit_findings(&self) -> Result<Vec<AuditFinding>, DesktopSessionError> {
+        self.with_unlocked(ApiOperation::AuditVault, |vault| {
+            Ok(build_audit_findings(&vault.entries, Utc::now()))
         })
     }
 

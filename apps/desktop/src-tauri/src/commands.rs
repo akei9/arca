@@ -6,8 +6,8 @@ use serde::Serialize;
 use tauri::{AppHandle, State};
 use vault_api::desktop_session::{DEFAULT_ENTRY_REVISION_LIMIT, MAX_ENTRY_REVISION_LIMIT};
 use vault_api::{
-    ClientKind, CreateEntryRequest as CreateEntryDto, EntryMutation as UpdateEntryDto,
-    EntryView as EntryDto, GeneratedSecret as GeneratedPassword,
+    AuditFinding, ClientKind, CreateEntryRequest as CreateEntryDto,
+    EntryMutation as UpdateEntryDto, EntryView as EntryDto, GeneratedSecret as GeneratedPassword,
     GeneratorParams as GeneratorConfigDto, RevealedSecret, RevisionView as RevisionDto,
     SecretString, VaultSummary as VaultInfo,
 };
@@ -192,6 +192,12 @@ pub fn search_entries(
     state: State<'_, AppState>,
 ) -> Result<Vec<EntryDto>, ArcaError> {
     state.session().search_entries(&query).map_err(Into::into)
+}
+
+#[tauri::command]
+/// Audits the unlocked vault. Findings name entries and rules, never passwords.
+pub fn audit_vault(state: State<'_, AppState>) -> Result<Vec<AuditFinding>, ArcaError> {
+    state.session().audit_findings().map_err(Into::into)
 }
 
 #[tauri::command]

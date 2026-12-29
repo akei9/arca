@@ -3,7 +3,7 @@ use std::io;
 use std::path::Path;
 
 use super::*;
-use crate::{generate_secret, GeneratorParams};
+use crate::{generate_secret, AuditFindingKind, GeneratorParams};
 
 #[test]
 fn native_session_signals_leave_passphrase_only_vaults_on_their_inactivity_policy() {
@@ -471,4 +471,38 @@ fn only_a_chosen_limit_shortens_an_existing_history() {
     session.apply_settings(None, None).expect("apply defaults");
     assert_eq!(rotate(None), 7);
     assert_eq!(rotate(Some(3)), 3);
+}
+
+#[test]
+fn audit_reports_findings_without_passwords_and_only_while_unlocked() {
+    let directory = tempfile::tempdir().expect("create fixture directory");
+    let session = DesktopVaultSession::default();
+    session
+        .create(
+            directory.path().join("vault.kdbx"),
+            fixture_passphrase(),
+            "Fixture",
+        )
+        .expect("create fixture");
+    let shared = fixture_passphrase();
+    let ids = [shared.clone(), shared.clone()].map(|password| {
+        session
+            .create_entry(request(password))
+            .expect("save entry")
+            .id
+    });
+
+    let findings = session.audit_findings().expect("audit fixture");
+    for id in ids {
+        assert!(findings.iter().any(|finding| {
+            finding.entry_id == id && finding.kind == AuditFindingKind::ReusedPassword
+        }));
+    }
+    assert!(!serde_json::to_string(&findings)
+        .expect("serialize findings")
+        .contains(shared.expose_secret()));
+
+    session.lock().expect("lock fixture");
+    let error = session.audit_findings().expect_err("deny a locked audit");
+    assert_eq!(vault_error(error), ApiError::stable(ErrorCode::VaultLocked));
 }
