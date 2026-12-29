@@ -51,7 +51,8 @@ release testing.
 8. Delete the entry and confirm it remains deleted after another relaunch.
 9. Generate a password, copy it, and confirm clipboard clearing follows the configured setting.
 10. Confirm auto-lock follows the configured inactivity timeout.
-11. Confirm audit findings do not passively reveal plaintext passwords.
+11. Change the theme and the revision limit, relaunch the app, and confirm it kept both.
+12. Confirm audit findings do not passively reveal plaintext passwords.
 
 ## Vault Files
 

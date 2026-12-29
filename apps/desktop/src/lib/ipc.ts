@@ -191,7 +191,8 @@ export interface TouchIdStatus {
 export interface Settings {
   autoLockTimeoutMinutes?: number | null;
   clipboardClearSeconds?: number | null;
-  entryRevisionLimit?: number;
+  /** `null` until someone chooses a limit. */
+  entryRevisionLimit?: number | null;
   theme: SettingsTheme;
   fontSize: number;
 }

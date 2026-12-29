@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_SETTINGS,
   RELEASE_AUTO_LOCK_OPTIONS,
   RELEASE_CLIPBOARD_CLEAR_OPTIONS,
   RELEASE_ENTRY_REVISION_OPTIONS,
@@ -44,6 +45,12 @@ describe('normalizeSettings', () => {
       theme: 'paper',
       fontSize: 16,
     });
+  });
+});
+
+describe('an unset revision limit', () => {
+  it('shows the default', () => {
+    expect(normalizeSettings({ ...DEFAULT_SETTINGS, entryRevisionLimit: null }).entryRevisionLimit).toBe(5);
   });
 });
 

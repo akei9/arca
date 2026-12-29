@@ -435,11 +435,15 @@ impl DesktopVaultSession {
         })
     }
 
+    /// Update an entry and keep `revision_limit` earlier versions of it.
+    ///
+    /// `None` means that nobody chose a limit. The default then bounds new history,
+    /// but never deletes versions from a history that is already longer.
     pub fn update_entry(
         &self,
         id: &str,
         mutation: EntryMutation,
-        revision_limit: usize,
+        revision_limit: Option<usize>,
     ) -> Result<EntryView, DesktopSessionError> {
         self.with_staged_write(ApiOperation::UpdateEntry, |vault| {
             if let Some(password) = &mutation.password {
@@ -450,11 +454,9 @@ impl DesktopVaultSession {
                 .iter_mut()
                 .find(|entry| entry.id == id)
                 .ok_or_else(entry_not_found)?;
-            core_entry::update_entry_with_revision_limit(
-                entry,
-                entry_patch(mutation),
-                revision_limit,
-            );
+            let limit = revision_limit
+                .unwrap_or_else(|| DEFAULT_ENTRY_REVISION_LIMIT.max(entry.revisions.len()));
+            core_entry::update_entry_with_revision_limit(entry, entry_patch(mutation), limit);
             let view = entry_view(entry);
             Ok((view, entries))
         })
@@ -473,9 +475,10 @@ impl DesktopVaultSession {
     }
 
     /// Apply vault settings after any required revision trim has committed.
+    /// Without a chosen `revision_limit`, existing history stays as it is.
     pub fn apply_settings(
         &self,
-        revision_limit: usize,
+        revision_limit: Option<usize>,
         timeout_minutes: Option<u64>,
     ) -> Result<(), DesktopSessionError> {
         self.client().require_operation(ApiOperation::SaveVault)?;
@@ -490,7 +493,9 @@ impl DesktopVaultSession {
                 .into())
             }
         };
-        let limit = revision_limit.min(MAX_ENTRY_REVISION_LIMIT);
+        let limit = revision_limit
+            .unwrap_or(MAX_ENTRY_REVISION_LIMIT)
+            .min(MAX_ENTRY_REVISION_LIMIT);
         let mut state = self.state()?;
         state.check_deadlines();
         if let Some(vault) = state.vault.as_mut() {

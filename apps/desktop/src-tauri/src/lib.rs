@@ -16,8 +16,9 @@ use commands::{
     reveal_entry_revision_password, search_entries, suggest_paths, unlock_vault, update_entry,
     update_settings,
 };
-use preferences::PreferencesState;
+use preferences::{settings_file_path, PreferencesState};
 use state::AppState;
+use tauri::Manager;
 
 pub fn run() -> tauri::Result<()> {
     tauri::Builder::default()
@@ -26,6 +27,9 @@ pub fn run() -> tauri::Result<()> {
         .manage(AppState::default())
         .manage(PreferencesState::default())
         .setup(|app| {
+            if let Ok(path) = settings_file_path(app.handle()) {
+                app.state::<AppState>().restore_settings(&path);
+            }
             inactivity::start(app.handle())?;
             #[cfg(target_os = "macos")]
             if macos_session::start(app.handle()) {

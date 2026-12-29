@@ -8,9 +8,7 @@ use crate::{generate_secret, GeneratorParams};
 #[test]
 fn native_session_signals_leave_passphrase_only_vaults_on_their_inactivity_policy() {
     let (_directory, session) = inactivity_fixture();
-    session
-        .apply_settings(DEFAULT_ENTRY_REVISION_LIMIT, None)
-        .unwrap();
+    session.apply_settings(None, None).unwrap();
     for event in [
         NativeDesktopSessionEvent::Suspended,
         NativeDesktopSessionEvent::Unverified,
@@ -82,12 +80,10 @@ fn only_timely_native_input_extends_the_deadline() {
 #[test]
 fn disabled_inactivity_leaves_the_vault_open_and_rejects_invalid_timeouts() {
     let (_directory, session) = inactivity_fixture();
-    session
-        .apply_settings(DEFAULT_ENTRY_REVISION_LIMIT, None)
-        .expect("disable timer");
+    session.apply_settings(None, None).expect("disable timer");
     for timeout in [0, 241, u64::MAX] {
         let error = session
-            .apply_settings(DEFAULT_ENTRY_REVISION_LIMIT, Some(timeout))
+            .apply_settings(None, Some(timeout))
             .expect_err("invalid timer");
         assert_eq!(vault_error(error).code, ErrorCode::InvalidInput);
     }
@@ -227,7 +223,7 @@ fn entries_are_saved_and_only_explicit_reveal_returns_passwords() {
                 password: Some(current.clone()),
                 ..EntryMutation::default()
             },
-            5,
+            Some(5),
         )
         .expect("rotate entry password");
     session
@@ -237,7 +233,7 @@ fn entries_are_saved_and_only_explicit_reveal_returns_passwords() {
                 title: Some("Renamed fixture".into()),
                 ..EntryMutation::default()
             },
-            5,
+            Some(5),
         )
         .expect("update metadata without changing password");
 
@@ -324,7 +320,7 @@ fn entry_password_validation_keeps_the_desktop_error() {
             password: Some(SecretString::new(String::new())),
             ..EntryMutation::default()
         },
-        5,
+        Some(5),
     );
 
     for result in [create, update] {
@@ -359,7 +355,7 @@ fn external_edit_preserves_in_memory_entries_and_disables_saving_until_reopen() 
                 title: Some("New title".into()),
                 ..EntryMutation::default()
             },
-            5,
+            Some(5),
         )
         .expect_err("reject conflicting save");
     assert_eq!(vault_error(error).code, ErrorCode::ExternalFileChanged);
@@ -435,4 +431,44 @@ fn request(password: SecretString) -> CreateEntryRequest {
         notes: None,
         tags: Vec::new(),
     }
+}
+
+#[test]
+fn only_a_chosen_limit_shortens_an_existing_history() {
+    let directory = tempfile::tempdir().expect("create fixture directory");
+    let session = DesktopVaultSession::default();
+    session
+        .create(
+            directory.path().join("vault.kdbx"),
+            fixture_passphrase(),
+            "Fixture",
+        )
+        .expect("create fixture");
+    let id = session
+        .create_entry(request(fixture_passphrase()))
+        .expect("save entry")
+        .id;
+    let rotate = |limit| {
+        session
+            .update_entry(
+                &id,
+                EntryMutation {
+                    password: Some(fixture_passphrase()),
+                    ..EntryMutation::default()
+                },
+                limit,
+            )
+            .expect("rotate password")
+            .revision_count
+    };
+
+    for count in [1, 2, 3, 4, 5, 5] {
+        assert_eq!(rotate(None), count);
+    }
+    for count in [6, 7] {
+        assert_eq!(rotate(Some(MAX_ENTRY_REVISION_LIMIT)), count);
+    }
+    session.apply_settings(None, None).expect("apply defaults");
+    assert_eq!(rotate(None), 7);
+    assert_eq!(rotate(Some(3)), 3);
 }

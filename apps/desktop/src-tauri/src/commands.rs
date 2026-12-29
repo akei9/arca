@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use tauri::{AppHandle, State};
-use vault_api::desktop_session::MAX_ENTRY_REVISION_LIMIT;
+use vault_api::desktop_session::{DEFAULT_ENTRY_REVISION_LIMIT, MAX_ENTRY_REVISION_LIMIT};
 use vault_api::{
     ClientKind, CreateEntryRequest as CreateEntryDto, EntryMutation as UpdateEntryDto,
     EntryView as EntryDto, GeneratedSecret as GeneratedPassword,
@@ -15,7 +15,7 @@ use vault_api::{
 use crate::error::ArcaError;
 use crate::preferences::{
     forget_recent_vault as remove_recent_vault, load_recent_vaults, persist_recent_vault,
-    preferences_file_path, PreferencesState, RecentVaultDto,
+    preferences_file_path, settings_file_path, stage_settings, PreferencesState, RecentVaultDto,
 };
 use crate::state::{AppState, Settings};
 
@@ -164,6 +164,14 @@ pub fn update_entry(
     data: UpdateEntryDto,
     state: State<'_, AppState>,
 ) -> Result<EntryDto, ArcaError> {
+    update_entry_in_state(id, data, state.inner())
+}
+
+fn update_entry_in_state(
+    id: String,
+    data: UpdateEntryDto,
+    state: &AppState,
+) -> Result<EntryDto, ArcaError> {
     let revision_limit = state.settings()?.entry_revision_limit;
     state
         .session()
@@ -269,21 +277,35 @@ pub fn get_settings(state: State<'_, AppState>) -> Result<Settings, ArcaError> {
 }
 
 #[tauri::command]
-/// Updates desktop settings and trims persisted revision history when needed.
-pub fn update_settings(settings: Settings, state: State<'_, AppState>) -> Result<(), ArcaError> {
-    update_settings_in_state(settings, state.inner())
+/// Saves desktop settings and trims persisted revision history when needed.
+pub fn update_settings(
+    settings: Settings,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), ArcaError> {
+    update_settings_in_state(settings, state.inner(), &settings_file_path(&app)?)
 }
 
-/// Applies settings to state and persists any revision-retention changes atomically.
-fn update_settings_in_state(mut settings: Settings, state: &AppState) -> Result<(), ArcaError> {
-    settings.entry_revision_limit = settings.entry_revision_limit.min(MAX_ENTRY_REVISION_LIMIT);
+/// Writes the new settings beside the old ones, trims history, then swaps the files.
+/// A full disk or a rejected vault save therefore changes nothing.
+fn update_settings_in_state(
+    mut settings: Settings,
+    state: &AppState,
+    settings_path: &Path,
+) -> Result<(), ArcaError> {
     let mut current = state.settings()?;
+    settings.entry_revision_limit = match settings.entry_revision_limit {
+        // The webview shows the default until someone chooses, and sends it back with other changes.
+        Some(DEFAULT_ENTRY_REVISION_LIMIT) if current.entry_revision_limit.is_none() => None,
+        chosen => chosen.map(|limit| limit.min(MAX_ENTRY_REVISION_LIMIT)),
+    };
+    let staged = stage_settings(settings_path, &settings)?;
     state.session().apply_settings(
         settings.entry_revision_limit,
         settings.auto_lock_timeout_minutes,
     )?;
     *current = settings;
-    Ok(())
+    staged.commit()
 }
 
 /// Expands and ranks path suggestions from a partial user input.
@@ -460,6 +482,7 @@ fn home_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::Theme;
     use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -601,14 +624,16 @@ mod tests {
         let path = root.join("vault.arca");
         let (_, entry) = create_revision_fixture(&state, &path, 2);
         let original_settings = state.settings().expect("read settings").clone();
+        let settings_path = root.join("config").join("settings.json");
         fs::write(&path, b"external test edit").expect("write external fixture");
 
         let error = update_settings_in_state(
             Settings {
-                entry_revision_limit: 1,
+                entry_revision_limit: Some(1),
                 ..Settings::default()
             },
             &state,
+            &settings_path,
         )
         .expect_err("must reject saving over an external edit");
 
@@ -627,6 +652,116 @@ mod tests {
             2
         );
         assert_eq!(*state.settings().expect("read settings"), original_settings);
+        assert!(fs::read_dir(root.join("config"))
+            .expect("list settings directory")
+            .next()
+            .is_none());
+        fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[test]
+    fn settings_that_cannot_be_saved_never_trim_the_vault() {
+        let state = AppState::default();
+        let root = unique_temp_dir();
+        let (_, entry) = create_revision_fixture(&state, &root.join("vault.arca"), 2);
+        fs::write(root.join("blocked"), b"").expect("block the settings directory");
+
+        let error = update_settings_in_state(
+            Settings {
+                entry_revision_limit: Some(1),
+                ..Settings::default()
+            },
+            &state,
+            &root.join("blocked").join("settings.json"),
+        )
+        .expect_err("report settings that were not saved");
+
+        assert_eq!(error.code, "preferences_unavailable");
+        assert_eq!(error.message, "Unable to save settings");
+        assert_eq!(revision_count(&state, &entry), 2);
+        assert_eq!(
+            *state.settings().expect("read settings"),
+            Settings::default()
+        );
+        fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[test]
+    fn settings_and_password_history_survive_a_restart() {
+        let root = unique_temp_dir();
+        let vault_path = root.join("vault.arca");
+        let settings_path = root.join("config").join("settings.json");
+        let chosen = Settings {
+            auto_lock_timeout_minutes: None,
+            clipboard_clear_seconds: Some(120),
+            entry_revision_limit: Some(MAX_ENTRY_REVISION_LIMIT),
+            theme: Theme::Ink,
+            font_size: 15,
+        };
+
+        let first_run = AppState::default();
+        let (password, entry) = create_revision_fixture(&first_run, &vault_path, 6);
+        update_settings_in_state(chosen.clone(), &first_run, &settings_path)
+            .expect("save settings");
+        drop(first_run);
+
+        let second_run = AppState::default();
+        second_run.restore_settings(&settings_path);
+        assert_eq!(*second_run.settings().expect("read settings"), chosen);
+        second_run
+            .session()
+            .unlock(vault_path, password)
+            .expect("reopen fixture");
+        rename_entry(&second_run, &entry);
+        assert_eq!(revision_count(&second_run, &entry), 7);
+        fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[test]
+    fn a_default_that_nobody_chose_never_shortens_history() {
+        // Earlier versions forgot the limit on exit, so the first run of this one finds no file.
+        let state = AppState::default();
+        let root = unique_temp_dir();
+        let settings_path = root.join("settings.json");
+        let (_, entry) = create_revision_fixture(&state, &root.join("vault.arca"), 6);
+        state.restore_settings(&settings_path);
+
+        // The webview sends the default it shows along with an unrelated change.
+        let mut shown = Settings {
+            entry_revision_limit: Some(DEFAULT_ENTRY_REVISION_LIMIT),
+            theme: Theme::Ink,
+            ..Settings::default()
+        };
+        update_settings_in_state(shown.clone(), &state, &settings_path).expect("change theme");
+        rename_entry(&state, &entry);
+        assert_eq!(revision_count(&state, &entry), 6);
+
+        shown.entry_revision_limit = Some(3);
+        update_settings_in_state(shown.clone(), &state, &settings_path).expect("choose 3");
+        assert_eq!(revision_count(&state, &entry), 3);
+        shown.entry_revision_limit = Some(DEFAULT_ENTRY_REVISION_LIMIT);
+        update_settings_in_state(shown.clone(), &state, &settings_path).expect("choose 5");
+        assert_eq!(*state.settings().expect("read settings"), shown);
+        fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[test]
+    fn unusable_saved_settings_leave_the_defaults() {
+        let root = unique_temp_dir();
+        let settings_path = root.join("settings.json");
+        for contents in [
+            r#"{"entryRevisionLimit":2"#,
+            r#"{"theme":"unknown"}"#,
+            r#"{"autoLockTimeoutMinutes":100000}"#,
+        ] {
+            fs::write(&settings_path, contents).expect("write unusable settings");
+            let state = AppState::default();
+            state.restore_settings(&settings_path);
+            assert_eq!(
+                *state.settings().expect("read settings"),
+                Settings::default()
+            );
+        }
         fs::remove_dir_all(root).expect("remove fixture");
     }
 
@@ -639,10 +774,11 @@ mod tests {
 
         update_settings_in_state(
             Settings {
-                entry_revision_limit: 1,
+                entry_revision_limit: Some(1),
                 ..Settings::default()
             },
             &state,
+            &root.join("settings.json"),
         )
         .expect("persist trimmed revisions");
         assert_eq!(
@@ -650,7 +786,7 @@ mod tests {
                 .settings()
                 .expect("read settings")
                 .entry_revision_limit,
-            1
+            Some(1)
         );
 
         state.session().lock().expect("lock fixture");
@@ -698,11 +834,29 @@ mod tests {
                         password: Some(synthetic_password()),
                         ..UpdateEntryDto::default()
                     },
-                    MAX_ENTRY_REVISION_LIMIT,
+                    Some(MAX_ENTRY_REVISION_LIMIT),
                 )
                 .expect("save fixture revision");
         }
         (password, entry.id)
+    }
+
+    /// Edits an entry the way the webview does, under the settings that apply right now.
+    fn rename_entry(state: &AppState, id: &str) {
+        let title = state.session().get_entry(id).expect("read entry").title;
+        let edit = UpdateEntryDto {
+            title: Some(format!("{title}, renamed")),
+            ..UpdateEntryDto::default()
+        };
+        update_entry_in_state(id.to_string(), edit, state).expect("rename entry");
+    }
+
+    fn revision_count(state: &AppState, id: &str) -> usize {
+        state
+            .session()
+            .get_entry(id)
+            .expect("read entry")
+            .revision_count
     }
 
     fn synthetic_password() -> SecretString {

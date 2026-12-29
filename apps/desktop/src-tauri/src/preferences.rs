@@ -8,8 +8,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 use crate::error::ArcaError;
+use crate::state::Settings;
 
 const PREFERENCES_FILE_NAME: &str = "preferences.json";
+const SETTINGS_FILE_NAME: &str = "settings.json";
 const PREFERENCES_VERSION: u8 = 2;
 pub const MAX_RECENT_VAULTS: usize = 5;
 
@@ -68,6 +70,20 @@ pub fn preferences_file_path(app: &AppHandle) -> Result<PathBuf, ArcaError> {
         .app_config_dir()
         .map(|directory| directory.join(PREFERENCES_FILE_NAME))
         .map_err(|_| ArcaError::preferences("Unable to locate desktop preferences"))
+}
+
+pub fn settings_file_path(app: &AppHandle) -> Result<PathBuf, ArcaError> {
+    Ok(preferences_file_path(app)?.with_file_name(SETTINGS_FILE_NAME))
+}
+
+/// Reads the settings of an earlier run. A missing or unreadable file gives `None`.
+pub fn load_settings(path: &Path) -> Option<Settings> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+/// Writes settings beside their file. They replace it on [`StagedFile::commit`].
+pub fn stage_settings(path: &Path, settings: &Settings) -> Result<StagedFile, ArcaError> {
+    stage_json(path, settings, "Unable to save settings")
 }
 
 pub fn load_recent_vaults(path: &Path) -> Result<Vec<RecentVaultDto>, ArcaError> {
@@ -207,14 +223,61 @@ fn persist_preferences(
     preferences: &DesktopPreferences,
     error_message: &'static str,
 ) -> Result<(), ArcaError> {
+    stage_json(preferences_path, preferences, error_message)?.commit()
+}
+
+/// A complete private file that has not replaced its destination yet.
+/// Dropping it discards the new contents and leaves the destination as it was.
+pub struct StagedFile {
+    path: PathBuf,
+    destination: PathBuf,
+    error_message: &'static str,
+}
+
+impl StagedFile {
+    pub fn commit(self) -> Result<(), ArcaError> {
+        fs::rename(&self.path, &self.destination)
+            .map_err(|_| ArcaError::preferences(self.error_message))?;
+
+        #[cfg(unix)]
+        self.destination
+            .parent()
+            .ok_or(io::ErrorKind::NotFound.into())
+            .and_then(fs::File::open)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|_| ArcaError::preferences(self.error_message))?;
+
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        // After a commit there is nothing left at this path.
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn stage_json(
+    destination: &Path,
+    contents: &impl Serialize,
+    error_message: &'static str,
+) -> Result<StagedFile, ArcaError> {
     let serialized =
-        serde_json::to_vec(preferences).map_err(|_| ArcaError::preferences(error_message))?;
-    let parent = preferences_path
+        serde_json::to_vec(contents).map_err(|_| ArcaError::preferences(error_message))?;
+    let parent = destination
         .parent()
         .ok_or_else(|| ArcaError::preferences(error_message))?;
-
     create_private_directory(parent, error_message)?;
-    replace_private_file(preferences_path, &serialized, error_message)
+
+    let staged = StagedFile {
+        path: staged_preferences_path(destination),
+        destination: destination.to_path_buf(),
+        error_message,
+    };
+    remove_file_if_present(&staged.path, error_message)?;
+    write_private_file(&staged.path, &serialized, error_message)?;
+    Ok(staged)
 }
 
 fn remove_file_if_present(path: &Path, error_message: &'static str) -> Result<(), ArcaError> {
@@ -233,33 +296,6 @@ fn create_private_directory(path: &Path, error_message: &'static str) -> Result<
         use std::os::unix::fs::PermissionsExt;
 
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            .map_err(|_| ArcaError::preferences(error_message))?;
-    }
-
-    Ok(())
-}
-
-fn replace_private_file(
-    path: &Path,
-    contents: &[u8],
-    error_message: &'static str,
-) -> Result<(), ArcaError> {
-    let staged_path = staged_preferences_path(path);
-    remove_file_if_present(&staged_path, error_message)?;
-    write_private_file(&staged_path, contents, error_message)?;
-
-    if fs::rename(&staged_path, path).is_err() {
-        let _ = fs::remove_file(&staged_path);
-        return Err(ArcaError::preferences(error_message));
-    }
-
-    #[cfg(unix)]
-    {
-        let parent = path
-            .parent()
-            .ok_or_else(|| ArcaError::preferences(error_message))?;
-        fs::File::open(parent)
-            .and_then(|directory| directory.sync_all())
             .map_err(|_| ArcaError::preferences(error_message))?;
     }
 

@@ -871,9 +871,7 @@ fn passphrase_publication_keeps_the_authentication_samples_only_if_unexpired() {
 fn expiry_fully_locks_only_a_quick_unlock_session_with_inactivity_disabled() {
     let fixture = Fixture::new();
     let session = &fixture.session;
-    session
-        .apply_settings(super::super::DEFAULT_ENTRY_REVISION_LIMIT, None)
-        .unwrap();
+    session.apply_settings(None, None).unwrap();
     fixture.enroll();
     {
         let mut state = session.state().unwrap();
