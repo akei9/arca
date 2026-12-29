@@ -6,11 +6,11 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, Utc};
 use url::Url;
+use vault_core::strength::{password_strength, StrengthLevel};
 use vault_core::types::VaultEntry;
 
 use crate::{AuditFinding, AuditFindingKind, AuditSeverity};
 
-const MIN_STRONG_PASSWORD_LENGTH: usize = 12;
 const STALE_ENTRY_DAYS: i64 = 180;
 
 pub(crate) fn build_audit_findings(
@@ -103,7 +103,7 @@ pub(crate) fn build_audit_findings(
                 "duplicate_detected",
             ));
         }
-        if entry.password.encode_utf16().count() < MIN_STRONG_PASSWORD_LENGTH {
+        if password_strength(&entry.password).level == StrengthLevel::Weak {
             findings.push(audit_finding(
                 AuditSeverity::High,
                 AuditFindingKind::WeakPassword,
@@ -318,6 +318,16 @@ mod tests {
         assert!(findings
             .iter()
             .all(|finding| finding.kind != AuditFindingKind::ReusedPassword));
+    }
+
+    #[test]
+    fn a_long_password_with_an_obvious_pattern_is_weak() {
+        let findings =
+            build_audit_findings(&[audit_entry("entry", "admin1234admin1234")], Utc::now());
+
+        assert!(findings
+            .iter()
+            .any(|finding| finding.kind == AuditFindingKind::WeakPassword));
     }
 
     #[test]

@@ -27,6 +27,7 @@ const fixtures = {
   generatorParams: 'generator_params.json',
   generatorPassphraseParams: 'generator_passphrase_params.json',
   generatorPinParams: 'generator_pin_params.json',
+  passwordStrengthCases: 'password_strength_cases.json',
   revealedSecret: 'revealed_secret_redacted.json',
   revisionView: 'revision_view.json',
   unsupportedFutureVersions: 'unsupported_future_versions.json',

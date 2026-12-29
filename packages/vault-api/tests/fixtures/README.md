@@ -14,3 +14,5 @@ Rules:
 - Non-secret DTO fixtures must not contain secret-bearing fields.
 - Secret-bearing response fixtures must use explicit redacted placeholder values
   only, never realistic passwords or copied secrets.
+- `password_strength_cases.json` holds synthetic passwords. The Rust rating and the desktop entry
+  form must both agree with it.

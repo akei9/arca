@@ -31,6 +31,7 @@ pub mod mobile_session;
 mod quick_unlock;
 
 pub use generator::generate_secret;
+pub use vault_core::strength::{PasswordStrength, StrengthLevel};
 
 /// Plaintext value that may cross a public API boundary only through explicit
 /// secret-bearing operations.

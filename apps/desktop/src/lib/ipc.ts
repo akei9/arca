@@ -149,6 +149,11 @@ export interface AuditFindingDto {
   meta: string;
 }
 
+export interface PasswordStrength {
+  level: 'weak' | 'fair' | 'strong' | 'excellent';
+  bits: number;
+}
+
 export interface ClientCapabilitiesDto {
   clientKind: ClientKind;
   capabilities: Capability[];
@@ -238,6 +243,10 @@ interface IpcCommandMap {
   reveal_entry_password: {
     args: { id: string };
     result: RevealedSecret;
+  };
+  get_entry_password_strength: {
+    args: { id: string };
+    result: PasswordStrength;
   };
   get_entry_revisions: {
     args: { id: string };
@@ -375,6 +384,11 @@ export function getEntry(id: string): Promise<EntryDto> {
 export async function revealEntryPassword(id: string): Promise<string> {
   const response = await invokeCommand('reveal_entry_password', { id });
   return response.secret;
+}
+
+/** Rates an entry's password in Rust, without revealing it. */
+export function getEntryPasswordStrength(id: string): Promise<PasswordStrength> {
+  return invokeCommand('get_entry_password_strength', { id });
 }
 
 /** Lists metadata-only revision views for an entry. */

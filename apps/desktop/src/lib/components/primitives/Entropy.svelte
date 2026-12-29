@@ -1,18 +1,19 @@
 <script lang="ts">
   interface Props {
-    filled?: number;
+    filled: number;
     segments?: number;
-    bits?: number;
-    strength?: string;
+    /** `null` when a number would flatter a weak password. */
+    bits: number | null;
+    strength: string;
     class?: string;
     [key: string]: unknown;
   }
 
   let {
-    filled = 13,
+    filled,
     segments = 16,
-    bits = 94,
-    strength = 'strong',
+    bits,
+    strength,
     class: className = '',
     ...rest
   }: Props = $props();
@@ -45,6 +46,6 @@
       <div class={`entropy__seg${segmentClass}`}></div>
     {/each}
   </div>
-  <span class="entropy__bits">{bits} bits</span>
-  <span class="entropy__cls">{strength}</span>
+  <span class="entropy__bits">{bits === null ? 'easy to guess' : `${bits} bits`}</span>
+  <span class={strength === 'weak' ? 'entropy__cls entropy__cls--weak' : 'entropy__cls'}>{strength}</span>
 </div>

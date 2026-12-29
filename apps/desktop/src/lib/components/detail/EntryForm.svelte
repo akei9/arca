@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { createEntry, generatePassword, updateEntry, type EntryDto } from '../../ipc';
   import { isEditableTarget } from '../../keyboard';
+  import { passwordStrength, strengthMeter } from '../../strength';
   import { uiState } from '../../stores/ui.svelte';
   import { clearEntryDraft, vaultState } from '../../stores/vault.svelte';
   import { Icon } from '../icons';
@@ -42,9 +43,6 @@
   const collectionOptions = $derived(deriveCollectionOptions(vaultState.entries, collection));
   const normalizedTags = $derived(parseTags(tags));
   const suggestedTags = $derived(deriveSuggestedTags(vaultState.entries, normalizedTags));
-  const entropyBits = $derived(estimateEntropyBits(password));
-  const entropyFilled = $derived(password ? Math.max(1, Math.min(16, Math.round(entropyBits / 8))) : 0);
-  const entropyStrength = $derived(passwordStrength(password, entropyBits));
   $effect(() => {
     const entry = editingEntry;
     const draft = entry ? null : vaultState.entryDraft;
@@ -295,94 +293,6 @@
     return [...seen];
   }
 
-  function estimateEntropyBits(value: string): number {
-    if (!value) {
-      return 0;
-    }
-
-    let pool = 0;
-
-    if (/[a-z]/.test(value)) {
-      pool += 26;
-    }
-
-    if (/[A-Z]/.test(value)) {
-      pool += 26;
-    }
-
-    if (/[0-9]/.test(value)) {
-      pool += 10;
-    }
-
-    if (/[^a-zA-Z0-9]/.test(value)) {
-      pool += 24;
-    }
-
-    return Math.round(value.length * Math.log2(pool || 26));
-  }
-
-  function passwordStrength(value: string, entropy: number): 'strong' | 'medium' | 'weak' {
-    if (!value || hasLowComplexityPattern(value)) {
-      return 'weak';
-    }
-
-    if (entropy >= 90) {
-      return 'strong';
-    }
-
-    if (entropy >= 60) {
-      return 'medium';
-    }
-
-    return 'weak';
-  }
-
-  function hasLowComplexityPattern(value: string): boolean {
-    const normalized = value.toLowerCase();
-
-    if (/(.)\1{3,}/.test(normalized) || isRepeatedToken(normalized) || hasSequentialRun(normalized)) {
-      return true;
-    }
-
-    const commonWords = ['password', 'admin', 'qwerty', 'welcome', 'letmein', 'secret', 'login', 'monkey', 'dragon'];
-
-    return commonWords.some((word) => normalized.includes(word));
-  }
-
-  function isRepeatedToken(value: string): boolean {
-    for (let size = 1; size <= Math.floor(value.length / 2); size += 1) {
-      if (value.length % size !== 0) {
-        continue;
-      }
-
-      const token = value.slice(0, size);
-
-      if (token.repeat(value.length / size) === value) {
-        return true;
-      }
-    }
-
-    return false;
-  }
-
-  function hasSequentialRun(value: string): boolean {
-    const sequences = ['abcdefghijklmnopqrstuvwxyz', '0123456789', 'qwertyuiop', 'asdfghjkl', 'zxcvbnm'];
-
-    return sequences.some((sequence) => {
-      for (let length = 4; length <= Math.min(value.length, sequence.length); length += 1) {
-        for (let index = 0; index <= sequence.length - length; index += 1) {
-          const run = sequence.slice(index, index + length);
-
-          if (value.includes(run) || value.includes(Array.from(run).reverse().join(''))) {
-            return true;
-          }
-        }
-      }
-
-      return false;
-    });
-  }
-
   function normalizeCollection(value: string): string {
     return value.trim().toLowerCase().replace(/\s+/g, '-');
   }
@@ -507,7 +417,7 @@
 
           {#if password}
             <div class="form-entropy">
-              <Entropy filled={entropyFilled} bits={entropyBits} strength={entropyStrength} />
+              <Entropy {...strengthMeter(passwordStrength(password))} />
             </div>
           {:else if passwordClearBlocked}
             <div id="password-clear-hint" class="form-hint form-hint--warn mono">

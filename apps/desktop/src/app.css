@@ -3491,6 +3491,7 @@ body {
 .entropy__seg--s { background: var(--vault);  }
 .entropy__bits { color: var(--text-2); }
 .entropy__cls  { color: var(--vault); font-weight: 600; }
+.entropy__cls--weak { color: var(--accent); }
 
 /* TOTP */
 .totp {

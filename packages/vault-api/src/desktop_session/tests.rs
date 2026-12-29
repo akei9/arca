@@ -3,7 +3,7 @@ use std::io;
 use std::path::Path;
 
 use super::*;
-use crate::{generate_secret, AuditFindingKind, GeneratorParams};
+use crate::{generate_secret, AuditFindingKind, GeneratorParams, StrengthLevel};
 
 #[test]
 fn native_session_signals_leave_passphrase_only_vaults_on_their_inactivity_policy() {
@@ -505,4 +505,50 @@ fn audit_reports_findings_without_passwords_and_only_while_unlocked() {
     session.lock().expect("lock fixture");
     let error = session.audit_findings().expect_err("deny a locked audit");
     assert_eq!(vault_error(error), ApiError::stable(ErrorCode::VaultLocked));
+}
+
+#[test]
+fn strength_follows_the_password_and_is_denied_while_locked() {
+    let directory = tempfile::tempdir().expect("create fixture directory");
+    let session = DesktopVaultSession::default();
+    session
+        .create(
+            directory.path().join("vault.kdbx"),
+            fixture_passphrase(),
+            "Fixture",
+        )
+        .expect("create fixture");
+    let id = session
+        .create_entry(request(SecretString::new("admin1234")))
+        .expect("save entry")
+        .id;
+    let level = || {
+        session
+            .entry_password_strength(&id)
+            .map(|rating| rating.level)
+    };
+    assert_eq!(level().expect("rate password"), StrengthLevel::Weak);
+
+    session
+        .update_entry(
+            &id,
+            EntryMutation {
+                password: Some(fixture_passphrase()),
+                ..EntryMutation::default()
+            },
+            None,
+        )
+        .expect("rotate password");
+    assert_eq!(level().expect("rate password"), StrengthLevel::Excellent);
+    let missing = session
+        .entry_password_strength("missing")
+        .expect_err("reject an unknown entry");
+    assert_eq!(vault_error(missing).code, ErrorCode::NotFound);
+
+    session.lock().expect("lock fixture");
+    let locked = level().expect_err("deny a locked rating");
+    assert_eq!(
+        vault_error(locked),
+        ApiError::stable(ErrorCode::VaultLocked)
+    );
 }

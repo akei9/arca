@@ -1,8 +1,14 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { revealEntryPassword, type EntryDto } from '../../ipc';
+  import {
+    getEntryPasswordStrength,
+    revealEntryPassword,
+    type EntryDto,
+    type PasswordStrength,
+  } from '../../ipc';
   import { COPY_CONFIRMATION_MS, writeConfiguredClipboardText } from '../../clipboard';
   import { isEditableTarget } from '../../keyboard';
+  import { strengthMeter } from '../../strength';
   import { Icon } from '../icons';
   import { Entropy, IconButton } from '../primitives';
 
@@ -23,6 +29,7 @@
   let passwordRevealed = $state(false);
   let revealedPassword = $state('');
   let passwordBusy = $state(false);
+  let strength = $state<PasswordStrength | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let revealTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -30,8 +37,6 @@
   const url = $derived(normalizedUrl || 'not_set');
   const username = $derived(entry.username.trim() || 'not_set');
   const displayedPassword = $derived(passwordRevealed ? formatInlineSecret(revealedPassword) : passwordMask);
-  const entropyBits = $derived(Math.max(72, Math.min(112, entry.title.length * 6 + entry.username.length * 4 + 48)));
-  const entropyFilled = $derived(Math.max(10, Math.min(16, Math.round(entropyBits / 7))));
 
   onDestroy(() => {
     if (copyTimer) {
@@ -182,6 +187,22 @@
     copied = null;
     clearRevealTimer();
   });
+
+  $effect(() => {
+    let current = true;
+    strength = null;
+    getEntryPasswordStrength(entry.id).then(
+      (rating) => {
+        if (current) strength = rating;
+      },
+      () => {
+        // The row stays empty. A made-up rating would be worse than none.
+      },
+    );
+    return () => {
+      current = false;
+    };
+  });
 </script>
 
 <div class="fields">
@@ -256,7 +277,9 @@
   <div class="field">
     <div class="field__k">entropy</div>
     <div>
-      <Entropy filled={entropyFilled} bits={entropyBits} />
+      {#if strength}
+        <Entropy {...strengthMeter(strength)} />
+      {/if}
     </div>
     <div></div>
   </div>

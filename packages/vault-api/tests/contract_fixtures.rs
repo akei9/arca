@@ -11,9 +11,10 @@ use vault_api::{
     },
     ApiError, ApiOperation, AuditFinding, AuditFindingKind, AuditSeverity, Capability,
     ClientCapabilities, ClientKind, ContractVersions, CreateEntryRequest, EntryMutation, EntryView,
-    ErrorCode, GeneratedSecret, GeneratorMode, GeneratorParams, RevealedSecret, RevisionView,
-    SecretString, VaultSummary,
+    ErrorCode, GeneratedSecret, GeneratorMode, GeneratorParams, PasswordStrength, RevealedSecret,
+    RevisionView, SecretString, VaultSummary,
 };
+use vault_core::strength::password_strength;
 
 #[test]
 fn contract_versions_match_golden_fixture() {
@@ -164,6 +165,24 @@ fn audit_finding_matches_golden_fixture() {
 
     assert_fixture("audit_finding.json", &finding);
     assert_round_trip("audit_finding.json", finding);
+}
+
+#[test]
+fn password_strength_matches_the_cases_shared_with_the_entry_form() {
+    #[derive(serde::Deserialize)]
+    struct Case {
+        password: String,
+        strength: PasswordStrength,
+    }
+
+    let cases: Vec<Case> = read_fixture_json("password_strength_cases.json");
+    for (index, case) in cases.into_iter().enumerate() {
+        assert_eq!(
+            password_strength(&case.password),
+            case.strength,
+            "case {index}"
+        );
+    }
 }
 
 #[test]

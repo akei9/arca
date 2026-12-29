@@ -11,10 +11,10 @@ mod touch_id_commands;
 
 use commands::{
     audit_vault, create_entry, create_vault, delete_entry, forget_recent_vault, generate_password,
-    get_entry, get_entry_revisions, get_recent_vaults, get_settings, inspect_vault_path,
-    is_vault_locked, list_entries, lock_vault, remember_current_vault, reveal_entry_password,
-    reveal_entry_revision_password, search_entries, suggest_paths, unlock_vault, update_entry,
-    update_settings,
+    get_entry, get_entry_password_strength, get_entry_revisions, get_recent_vaults, get_settings,
+    inspect_vault_path, is_vault_locked, list_entries, lock_vault, remember_current_vault,
+    reveal_entry_password, reveal_entry_revision_password, search_entries, suggest_paths,
+    unlock_vault, update_entry, update_settings,
 };
 use preferences::{settings_file_path, PreferencesState};
 use state::AppState;
@@ -48,6 +48,7 @@ pub fn run() -> tauri::Result<()> {
             list_entries,
             get_entry,
             reveal_entry_password,
+            get_entry_password_strength,
             get_entry_revisions,
             reveal_entry_revision_password,
             create_entry,

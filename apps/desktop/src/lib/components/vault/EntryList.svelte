@@ -2,6 +2,7 @@
   import { onMount, tick } from 'svelte';
   import type { EntryDto } from '../../ipc';
   import { isEditableTarget, primaryModifierPressed } from '../../keyboard';
+  import { getAuditState } from '../../stores/audit.svelte';
   import { uiState } from '../../stores/ui.svelte';
   import { clearEntryDraft, vaultState } from '../../stores/vault.svelte';
   import { Icon } from '../icons';
@@ -54,7 +55,10 @@
     { key: 'archive', label: 'archive', count: countByFilter('archive', recentIds) },
   ]);
   const tags = $derived(deriveTags(vaultState.entries));
-  const entropyScore = $derived(vaultState.entries.length > 0 ? '98.2%' : '0.0%');
+  const auditState = $derived(getAuditState());
+  const healthScore = $derived(
+    auditState.status === 'ready' && auditState.entryCount > 0 ? `${auditState.score}%` : '–',
+  );
   const sealedAt = $derived(formatTimestamp(vaultState.lastSaved));
   const emptyState = $derived(describeEmptyState(vaultState.entries.length));
 
@@ -404,7 +408,7 @@
     <div class="hero__meta mono">
       <span>encryption · <b>chacha20</b></span>
       <span>sealed · <b>{sealedAt}</b></span>
-      <span>entropy · <b class="vault-list__score">{entropyScore}</b></span>
+      <span>health · <b class="vault-list__score">{healthScore}</b></span>
     </div>
   </div>
 

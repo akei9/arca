@@ -8,8 +8,8 @@ use vault_api::desktop_session::{DEFAULT_ENTRY_REVISION_LIMIT, MAX_ENTRY_REVISIO
 use vault_api::{
     AuditFinding, ClientKind, CreateEntryRequest as CreateEntryDto,
     EntryMutation as UpdateEntryDto, EntryView as EntryDto, GeneratedSecret as GeneratedPassword,
-    GeneratorParams as GeneratorConfigDto, RevealedSecret, RevisionView as RevisionDto,
-    SecretString, VaultSummary as VaultInfo,
+    GeneratorParams as GeneratorConfigDto, PasswordStrength, RevealedSecret,
+    RevisionView as RevisionDto, SecretString, VaultSummary as VaultInfo,
 };
 
 use crate::error::ArcaError;
@@ -123,6 +123,18 @@ pub fn reveal_entry_password(
     state
         .session()
         .reveal_entry_password(&id)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+/// Rates the current password for one entry without returning it.
+pub fn get_entry_password_strength(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<PasswordStrength, ArcaError> {
+    state
+        .session()
+        .entry_password_strength(&id)
         .map_err(Into::into)
 }
 
